@@ -5,8 +5,8 @@ Applications supply chunks of input and handle parsing events through
 type-bound callbacks. The library builds with a Fortran compiler and CMake.
 
 The parser accepts optional comments, trailing commas, and leading decimal
-points. This version decodes ordinary JSON escapes and passes through literal
-non-ASCII bytes. Unicode escapes and UTF-8 validation are deferred.
+points. It decodes JSON escapes, including Unicode surrogate pairs, and
+validates literal UTF-8 in strings and object keys by default.
 
 Also included in YAJL-Fort is a module that defines data structures for
 representing JSON data, and procedures for populating the data structures

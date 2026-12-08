@@ -122,6 +122,7 @@ program native_parser_test
     call status_tests()
     call trailing_garbage_tests()
     call document_option_tests()
+    call unicode_tests()
     call diagnostic_tests()
     call buffer_and_depth_tests()
     call json_module_tests()
@@ -157,9 +158,9 @@ contains
         '.5', '-.5', '.', '-.', '/*x*/1', '1//x', '1!x']
 
     call verify_partitions('{"a": [0,-1,3.5,1e2,true,false,null,{},[],""],"a":' // quoted // &
-        '," ": "a  ","": "' // char(255) // '"}', &
+        '," ": "a  ","": "b"}', &
         '{|Ka|[|I0|I-1|' // real_event(3.5_FYAJL_REAL_KIND) // '|' // real_event(100.0_FYAJL_REAL_KIND) // &
-        '|true|false|null|{|}|[|]|S|]|Ka|S' // decoded // '|K |Sa  |K|S' // char(255) // '|}|')
+        '|true|false|null|{|}|[|]|S|]|Ka|S' // decoded // '|K |Sa  |K|Sb|}|')
     call verify_partitions('42', 'I42|')
     call verify_partitions('null', 'null|')
     call verify_partitions('true', 'true|')
@@ -171,7 +172,6 @@ contains
     call verify_partitions('9223372036854775808')
     call verify_partitions('-9223372036854775809')
     call verify_partitions('1e999')
-    call verify_partitions('"' // bs // 'u0041"')
     call verify_partitions('"' // bs // 'q"')
     call verify_partitions('"' // bs)
     call verify_partitions('"open')
@@ -341,11 +341,11 @@ contains
     call check(stat == FYAJL_STATUS_ERROR, 'unset_option had no effect')
 
     call parser%init(callbacks)
-    call parser%set_option(FYAJL_DONT_VALIDATE_STRINGS, stat)
+    call parser%set_option(-1, stat)
     call check(stat == FYAJL_STATUS_ERROR, 'Unsupported option was accepted')
     call check(index(fyajl_get_error(parser), 'Unsupported') == 1, 'Unsupported option diagnostic missing')
     call parser%init(callbacks)
-    call parser%set_option(FYAJL_DONT_VALIDATE_STRINGS)
+    call parser%set_option(-1)
     call parser%parse('[]', stat)
     call check(stat == FYAJL_STATUS_ERROR, 'Unchecked unsupported option did not produce a parser error')
     call parser%init(callbacks)
@@ -468,6 +468,74 @@ contains
 
   end subroutine document_option_tests
 
+  subroutine unicode_tests ()
+
+    character(*), parameter :: u = bs // 'u'
+    character(*), parameter :: e_acute = char(195) // char(169), euro = char(226) // char(130) // char(172), &
+        clef = char(240) // char(157) // char(132) // char(158)
+    character(*), parameter :: first_three_bytes = char(224) // char(160) // char(128), &
+        first_four_bytes = char(240) // char(144) // char(128) // char(128), &
+        last_four_bytes = char(244) // char(143) // char(191) // char(191)
+    integer, parameter :: unchecked = FYAJL_DONT_VALIDATE_STRINGS
+    character(6), parameter :: bad_utf8(*) = [character(6) :: &
+        '"' // char(128) // '"', &                                 ! stray continuation
+        '"' // char(192) // char(128) // '"', &                    ! overlong two-byte sequence
+        '"' // char(224) // char(159) // char(191) // '"', &       ! overlong three-byte sequence
+        '"' // char(237) // char(160) // char(128) // '"', &       ! encoded surrogate
+        '"' // char(240) // char(143) // char(191) // char(191) // '"', &  ! overlong four-byte sequence
+        '"' // char(244) // char(144) // char(128) // char(128) // '"', &  ! above U+10FFFF
+        '"' // char(245) // char(128) // char(128) // char(128) // '"', &  ! invalid leading byte
+        '"' // char(226) // char(130) // '"', &                    ! closing quote instead of continuation
+        '"' // char(194) // 'x"']                                  ! ASCII instead of continuation
+    type(fyajl_parser) :: parser
+    type(fyajl_status) :: stat
+    type(recorder), target :: callbacks
+    integer :: i
+
+    call verify_partitions('"' // u // '0041' // u // '0000B"', 'SA' // achar(0) // 'B|')
+    call verify_partitions('{"' // u // '00e9":"' // u // '20AC' // u // 'D834' // u // 'dD1e"}', &
+        '{|K' // e_acute // '|S' // euro // clef // '|}|')
+    call verify_partitions('"' // u // '0800' // u // 'D800' // u // 'DC00' // u // 'DBFF' // u // 'DFFF"', &
+        'S' // first_three_bytes // first_four_bytes // last_four_bytes // '|')
+    call verify_partitions('{"' // e_acute // '":"' // euro // clef // '"}', '{|K' // e_acute // '|S' // euro // clef // '|}|')
+    call verify_partitions('"' // first_three_bytes // first_four_bytes // last_four_bytes // '"', &
+        'S' // first_three_bytes // first_four_bytes // last_four_bytes // '|')
+    call verify_partitions('"' // repeat('x', 127) // u // 'D834' // u // 'DD1E"', &
+        'S' // repeat('x', 127) // clef // '|')
+
+    call verify_partitions('"' // u // '12x4"')
+    call verify_partitions('"' // u // '123"')
+    call verify_partitions('"' // u // '123', options=[unchecked, partial])
+    call verify_partitions('"' // u // 'D800"')
+    call verify_partitions('"' // u // 'D800', options=[partial])
+    call verify_partitions('"' // u // 'D800' // bs, options=[partial])
+    call verify_partitions('"' // u // 'D800' // bs // 'n"')
+    call verify_partitions('"' // u // 'D800' // u // '0041"')
+    call verify_partitions('"' // u // 'D800' // u // 'D800"')
+    call verify_partitions('"' // u // 'DC00"', options=[unchecked])
+    call verify_partitions('"' // achar(0) // '"', options=[unchecked])
+
+    do i = 1, size(bad_utf8)
+      call verify_partitions(trim(bad_utf8(i)))
+    end do
+    call verify_partitions('"' // char(194) // bs // 'n"')
+    call verify_partitions('"' // char(226) // char(130), options=[partial])
+    call verify_partitions('"' // char(226) // char(130), '', [partial, unchecked])
+    call verify_partitions('"' // char(255) // u // '0041"', 'S' // char(255) // 'A|', [unchecked])
+    call verify_partitions('{"' // char(255) // '":null}')
+    call verify_partitions('{"' // char(255) // '":null}', '{|K' // char(255) // '|null|}|', [unchecked])
+
+    callbacks%trace = ''
+    call parser%init(callbacks)
+    call parser%set_option(unchecked, stat)
+    call assert_ok(parser, stat)
+    call parser%unset_option(unchecked, stat)
+    call assert_ok(parser, stat)
+    call parser%parse('"' // char(255) // '"', stat)
+    call check(stat == FYAJL_STATUS_ERROR, 'unset_option did not restore UTF-8 validation')
+
+  end subroutine unicode_tests
+
   subroutine diagnostic_tests ()
     type(fyajl_parser) :: parser
     type(fyajl_status) :: stat
@@ -509,9 +577,22 @@ contains
     call check(index(message, lf // '"' // bs // 'x00"' // lf // ' ^') > 0, message)
 
     call parser%init(callbacks)
-    call parser%parse('"' // bs // 'u0041"', stat)
-    call check(stat == FYAJL_STATUS_ERROR, 'Unicode escape accepted in phase 1')
-    call check(index(fyajl_get_error(parser), 'Unicode escapes') == 1, 'Missing Unicode diagnostic')
+    call parser%parse('"' // bs // 'u12', stat)
+    call assert_ok(parser, stat)
+    call parser%parse('x4"', stat)
+    call check(stat == FYAJL_STATUS_ERROR, 'Malformed Unicode escape accepted')
+    message = fyajl_get_error(parser)
+    call check(index(message, 'hexadecimal digit') > 0 .and. index(message, ', byte 6)') > 0, message)
+    call check(parser%bytes_consumed() == 0, 'Consumed an invalid hexadecimal digit')
+
+    call parser%init(callbacks)
+    call parser%parse('"' // char(224), stat)
+    call assert_ok(parser, stat)
+    call parser%parse(char(159) // char(191) // '"', stat)
+    call check(stat == FYAJL_STATUS_ERROR, 'Overlong UTF-8 accepted across buffers')
+    message = fyajl_get_error(parser)
+    call check(index(message, 'UTF-8 continuation byte') > 0 .and. index(message, ', byte 3)') > 0, message)
+    call check(parser%bytes_consumed() == 0, 'Consumed an invalid UTF-8 continuation byte')
 
     call parser%init(callbacks)
     call parser%parse(repeat('9', 2048), stat)
@@ -594,6 +675,10 @@ contains
     call json_from_string('{"a":1,"a":2}', value, stat, message)
     call check(stat /= 0, 'JSON tree accepted a duplicate key')
     call check(index(message, 'Client canceled') == 1, message)
+    call check(index(message, 'object member with this name already exists') > 0, message)
+
+    call json_from_string('{"' // bs // 'u00e9":1,"' // char(195) // char(169) // '":2}', value, stat, message)
+    call check(stat /= 0, 'JSON tree treated an escaped key and its UTF-8 form as distinct')
     call check(index(message, 'object member with this name already exists') > 0, message)
 
     call json_from_string('42', value, stat, message)

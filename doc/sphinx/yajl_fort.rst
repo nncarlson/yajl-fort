@@ -32,6 +32,7 @@ Parameters
     ``FYAJL_STATUS_CLIENT_CANCELED``
   * option:
     ``FYAJL_ALLOW_COMMENTS``,
+    ``FYAJL_DONT_VALIDATE_STRINGS``,
     ``FYAJL_ALLOW_BANG_COMMENTS``,
     ``FYAJL_ALLOW_TRAILING_GARBAGE``,
     ``FYAJL_ALLOW_MULTIPLE_DOCUMENTS``,
@@ -220,6 +221,10 @@ puts the parser in the error state, including when ``stat`` is omitted.
 
 ``FYAJL_ALLOW_COMMENTS``
   Permit ``//`` line comments and non-nested ``/* ... */`` block comments.
+``FYAJL_DONT_VALIDATE_STRINGS``
+  Pass literal non-ASCII bytes through in strings and object keys without
+  checking their UTF-8 encoding. Escape syntax, surrogate pairing, and the
+  rules for unescaped control bytes still apply.
 ``FYAJL_ALLOW_BANG_COMMENTS``
   Permit ``!`` line comments.
 ``FYAJL_ALLOW_TRAILING_GARBAGE``
@@ -234,8 +239,8 @@ puts the parser in the error state, including when ``stat`` is omitted.
 ``FYAJL_ALLOW_PARTIAL_DOCUMENT``
   Allow end of input before a complete top-level value, including inside an
   open container, string, or block comment. Only completed tokens deliver
-  callbacks. Invalid syntax and incomplete literals, numbers, and escapes
-  still cause errors.
+  callbacks. Invalid syntax and incomplete literals, numbers, escapes, and
+  UTF-8 sequences under validation still cause errors.
 ``FYAJL_ALLOW_TRAILING_COMMAS``
   Permit one final comma in a nonempty array or object, such as ``[1,]``.
 ``FYAJL_ALLOW_LEADING_DECIMAL_POINT``
@@ -245,16 +250,16 @@ puts the parser in the error state, including when ``stat`` is omitted.
 Comments can appear wherever whitespace is allowed. A line comment ends at
 LF, CRLF, CR, or EOF. CRLF counts as one line ending.
 
-This version rejects ``FYAJL_DONT_VALIDATE_STRINGS`` at configuration time.
-
 Encoding, numbers, and limits
 -----------------------------
 
 The parser assumes eight-bit default character storage that preserves input
-bytes. Syntax is recognized using ASCII. The parser decodes the ordinary
-JSON escapes, rejects unescaped control bytes, and reports a specific error
-for Unicode escapes. Literal non-ASCII bytes are passed through without
-UTF-8 validation.
+bytes. Syntax is recognized using ASCII. String and object-key callbacks
+receive UTF-8 bytes. The parser decodes JSON escapes including ``\uXXXX``,
+combines UTF-16 surrogate pairs, and preserves an embedded zero byte from
+``\u0000``. It rejects unpaired surrogates and unescaped control bytes.
+Literal UTF-8 is validated by default. The parser measures string lengths
+and source positions in bytes.
 
 Numbers with a decimal point or exponent use the real callback. Other
 numbers use the integer callback. After syntax validation, the parser uses

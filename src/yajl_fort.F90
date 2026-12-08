@@ -62,11 +62,9 @@ module yajl_fort
       FYAJL_STATUS_CLIENT_CANCELED = fyajl_status(1), FYAJL_STATUS_ERROR = fyajl_status(2)
   public :: fyajl_get_error, fyajl_status_to_string
 
-  integer, parameter, public :: FYAJL_ALLOW_COMMENTS = 1, FYAJL_ALLOW_TRAILING_GARBAGE = 4, &
+  integer, parameter, public :: FYAJL_ALLOW_COMMENTS = 1, FYAJL_DONT_VALIDATE_STRINGS = 2, FYAJL_ALLOW_TRAILING_GARBAGE = 4, &
       FYAJL_ALLOW_MULTIPLE_DOCUMENTS = 8, FYAJL_ALLOW_PARTIAL_DOCUMENT = 16, FYAJL_ALLOW_BANG_COMMENTS = 32, &
       FYAJL_ALLOW_TRAILING_COMMAS = 64, FYAJL_ALLOW_LEADING_DECIMAL_POINT = 128
-  ! Retain this legacy identifier so callers can detect the unsupported option at run time.
-  integer, parameter, public :: FYAJL_DONT_VALIDATE_STRINGS = 2
 
   integer, parameter :: uninitialized = 0, active = 1, completed = 2, failed = 3, canceled = 4
   integer, parameter :: root_value = 1, root_end = 2, object_first = 3, object_key = 4, &
@@ -75,12 +73,15 @@ module yajl_fort
   integer, parameter :: no_token = 0, map_open = 1, map_close = 2, array_open = 3, array_close = 4, &
       colon = 5, comma = 6, string_token = 7, number_token = 8, null_token = 9, true_token = 10, false_token = 11
   integer, parameter :: between_tokens = 0, after_slash = 1, line_comment = 2, block_comment = 3, &
-      block_star = 4, in_string = 5, in_escape = 6, in_literal = 7, in_number = 8
+      block_star = 4, in_string = 5, in_escape = 6, in_literal = 7, in_number = 8, &
+      in_unicode = 9, expect_low_backslash = 10, expect_low_u = 11
   integer, parameter :: number_start = 1, number_minus = 2, number_zero = 3, number_whole = 4, &
       number_dot = 5, number_fraction = 6, number_e = 7, number_esign = 8, number_exponent = 9
 
   integer, parameter :: depth_limit = 4096, token_limit = 64 * 1024 * 1024
   integer, parameter :: excerpt_radius = 64, history_size = 2 * excerpt_radius
+  integer, parameter :: high_surrogate_first = int(z'D800'), low_surrogate_first = int(z'DC00'), &
+      low_surrogate_last = int(z'DFFF')
   character, parameter :: tab = achar(9), lf = achar(10), cr = achar(13), backslash = achar(92)
 
   type :: source_position
@@ -93,10 +94,13 @@ module yajl_fort
   type :: scanner
     integer :: state = between_tokens
     logical :: allow_comments = .false., allow_bang_comments = .false., allow_leading_point = .false.
+    logical :: validate_utf8 = .true.
     logical :: newline_pending = .false., token_after_newline = .false.
     type(source_position) :: token_start
     character(:), allocatable :: text  ! reusable token buffer
     integer :: length = 0, number_state = number_start
+    integer :: unicode_unit = 0, unicode_digits = 0, high_surrogate = 0
+    integer :: utf8_remaining = 0, utf8_min = 128, utf8_max = 191
     character(5) :: literal = ''
     integer :: literal_length = 0, literal_matched = 0, literal_token = no_token
     ! Scanner routines expect a blank message on entry. A nonblank message
@@ -106,6 +110,7 @@ module yajl_fort
   contains
     procedure :: scan_byte, scan_eof
     procedure :: start_token, scan_string, scan_number, finish_number, is_delimiter
+    procedure :: scan_unicode, scan_utf8, append_utf8
     procedure :: append_byte, grow_text
   end type
 
@@ -172,6 +177,8 @@ contains
       select case (option)
       case (FYAJL_ALLOW_COMMENTS)
         this%lexer%allow_comments = enable
+      case (FYAJL_DONT_VALIDATE_STRINGS)
+        this%lexer%validate_utf8 = .not. enable
       case (FYAJL_ALLOW_TRAILING_GARBAGE)
         this%allow_trailing_garbage = enable
       case (FYAJL_ALLOW_MULTIPLE_DOCUMENTS)
@@ -809,16 +816,19 @@ contains
   ! comment span input buffers. Return NO_TOKEN when this byte does not
   ! complete a token. CONSUMED tells PARSE_INPUT whether to advance.
   !
-  ! State           Meaning
-  ! between_tokens  Skip whitespace, check for comments, or call START_TOKEN.
-  ! after_slash     Expect "/" or "*" to choose the comment kind.
-  ! line_comment    Consume comment text up to a line break.
-  ! block_comment   Consume comment text and look for "*".
-  ! block_star      A "*" was seen in a block comment. "/" closes it.
-  ! in_string       Read quoted text with SCAN_STRING.
-  ! in_escape       Read the byte after a string backslash with SCAN_STRING.
-  ! in_number       Scan number text with SCAN_NUMBER and finish at a delimiter.
-  ! in_literal      Match null, true, or false, then normally check a delimiter.
+  ! State                 Meaning
+  ! between_tokens        Skip whitespace, check for comments, or call START_TOKEN.
+  ! after_slash           Expect "/" or "*" to choose the comment kind.
+  ! line_comment          Consume comment text up to a line break.
+  ! block_comment         Consume comment text and look for "*".
+  ! block_star            A "*" was seen in a block comment. "/" closes it.
+  ! in_string             Read quoted text with SCAN_STRING.
+  ! in_escape             Read the byte after a backslash with SCAN_STRING.
+  ! in_unicode            Read four hex digits with SCAN_UNICODE.
+  ! expect_low_backslash  Expect a backslash to start the low-surrogate escape.
+  ! expect_low_u          Expect "u" after the low-surrogate backslash.
+  ! in_number             Scan number text with SCAN_NUMBER.
+  ! in_literal            Match null, true, or false and check for a delimiter.
   !
   ! Within in_number, number_state tracks the syntax of the number.
   !
@@ -891,6 +901,9 @@ contains
     case (in_string, in_escape)
       call this%scan_string(byte, position, token)
 
+    case (in_unicode, expect_low_backslash, expect_low_u)
+      call this%scan_unicode(byte, position)
+
     case (in_number)
       if (this%is_delimiter(byte)) then
         consumed = .false.
@@ -956,6 +969,8 @@ contains
     case ('"')
       this%state = in_string
       this%length = 0
+      this%utf8_remaining = 0
+      this%high_surrogate = 0
       if (.not. allocated(this%text)) call this%grow_text(position)
     case ('n', 't', 'f')
       this%state = in_literal
@@ -986,8 +1001,9 @@ contains
 
   end subroutine start_token
 
-  ! Scan one byte of a quoted string, decoding escapes into the token buffer.
-  ! Emit a string token when the closing quote is reached.
+  ! Scan one byte of a quoted string, decoding ordinary escapes into the
+  ! token buffer. Validate literal UTF-8 bytes and start a Unicode escape
+  ! when a backslash is followed by "u". Emit a token at the closing quote.
   ! SCAN_BYTE calls this in state in_string or in_escape. In the latter state,
   ! the current byte follows a backslash.
 
@@ -1002,6 +1018,10 @@ contains
 
     token = no_token
     if (this%state == in_string) then
+      if (this%validate_utf8 .and. (this%utf8_remaining > 0 .or. iachar(byte) >= 128)) then
+        call this%scan_utf8(byte, position)
+        return
+      end if
       select case (byte)
       case ('"')
         token = string_token
@@ -1031,7 +1051,10 @@ contains
       case ('t')
         decoded = tab
       case ('u')
-        this%message = 'Unicode escapes are not supported in this version.'
+        this%unicode_unit = 0
+        this%unicode_digits = 0
+        this%state = in_unicode
+        return
       case default
         this%message = 'Invalid escape in JSON string.'
       end select
@@ -1045,6 +1068,160 @@ contains
     end if
 
   end subroutine scan_string
+
+  ! Accumulate four hex digits per Unicode escape. A high surrogate
+  ! requires a second escape with a low surrogate before emitting UTF-8.
+  ! Keep the digits and any pending surrogate across input buffers.
+
+  subroutine scan_unicode(this, byte, position)
+
+    class(scanner), intent(inout) :: this
+    character, intent(in) :: byte
+    type(source_position), intent(in) :: position
+
+    integer :: digit, codepoint
+
+    select case (this%state)
+    case (expect_low_backslash)
+      if (byte == backslash) then
+        this%state = expect_low_u
+      else
+        this%message = 'Expected a low surrogate after a high surrogate.'
+        this%error_at = position
+      end if
+      return
+    case (expect_low_u)
+      if (byte == 'u') then
+        this%unicode_unit = 0
+        this%unicode_digits = 0
+        this%state = in_unicode
+      else
+        this%message = 'Expected a low surrogate after a high surrogate.'
+        this%error_at = position
+      end if
+      return
+    end select
+
+    select case (byte)
+    case ('0':'9')
+      digit = iachar(byte) - iachar('0')
+    case ('A':'F')
+      digit = iachar(byte) - iachar('A') + 10
+    case ('a':'f')
+      digit = iachar(byte) - iachar('a') + 10
+    case default
+      this%message = 'Expected a hexadecimal digit in a Unicode escape.'
+      this%error_at = position
+      return
+    end select
+    this%unicode_unit = 16*this%unicode_unit + digit
+    this%unicode_digits = this%unicode_digits + 1
+    if (this%unicode_digits < 4) return
+
+    codepoint = this%unicode_unit
+    if (this%high_surrogate /= 0) then
+      if (codepoint < low_surrogate_first .or. codepoint > low_surrogate_last) then
+        this%message = 'Expected a low surrogate after a high surrogate.'
+        this%error_at = position
+        return
+      end if
+      codepoint = 65536 + 1024*(this%high_surrogate - high_surrogate_first) + (codepoint - low_surrogate_first)
+      this%high_surrogate = 0
+    else if (codepoint >= high_surrogate_first .and. codepoint < low_surrogate_first) then
+      this%high_surrogate = codepoint
+      this%state = expect_low_backslash
+      return
+    else if (codepoint >= low_surrogate_first .and. codepoint <= low_surrogate_last) then
+      this%message = 'Unexpected low surrogate in a Unicode escape.'
+      this%error_at = position
+      return
+    end if
+
+    call this%append_utf8(codepoint, position)
+    this%state = in_string
+
+  end subroutine scan_unicode
+
+  ! Validate and append one literal UTF-8 byte. Restricted first continuation
+  ! ranges reject overlong encodings, surrogates, and values above U+10FFFF.
+
+  subroutine scan_utf8(this, byte, position)
+
+    class(scanner), intent(inout) :: this
+    character, intent(in) :: byte
+    type(source_position), intent(in) :: position
+
+    integer :: code
+
+    code = iachar(byte)
+    if (this%utf8_remaining > 0) then
+      if (code < this%utf8_min .or. code > this%utf8_max) then
+        this%message = 'Invalid UTF-8 continuation byte in JSON string.'
+        this%error_at = position
+        return
+      end if
+      this%utf8_remaining = this%utf8_remaining - 1
+      this%utf8_min = 128
+      this%utf8_max = 191
+    else
+      select case (code)
+      case (194:223)
+        this%utf8_remaining = 1
+      case (224:239)
+        this%utf8_remaining = 2
+        if (code == 224) this%utf8_min = 160
+        if (code == 237) this%utf8_max = 159
+      case (240:244)
+        this%utf8_remaining = 3
+        if (code == 240) this%utf8_min = 144
+        if (code == 244) this%utf8_max = 143
+      case default
+        this%message = 'Invalid UTF-8 leading byte in JSON string.'
+        this%error_at = position
+        return
+      end select
+    end if
+    call this%append_byte(byte, position)
+
+  end subroutine scan_utf8
+
+  ! Encode a Unicode scalar value as UTF-8 and append it to the token buffer.
+
+  subroutine append_utf8(this, codepoint, position)
+
+    class(scanner), intent(inout) :: this
+    integer, intent(in) :: codepoint
+    type(source_position), intent(in) :: position
+
+    character(4) :: bytes
+    integer :: length, lead, remaining, i
+
+    select case (codepoint)
+    case (:127)
+      length = 1
+      lead = 0
+    case (128:2047)
+      length = 2
+      lead = 192
+    case (2048:65535)
+      length = 3
+      lead = 224
+    case default
+      length = 4
+      lead = 240
+    end select
+    remaining = codepoint
+    do i = length, 2, -1
+      bytes(i:i) = char(128 + mod(remaining, 64))
+      remaining = remaining / 64
+    end do
+    bytes(1:1) = char(lead + remaining)
+    do i = 1, length
+      call this%append_byte(bytes(i:i), position)
+      if (this%message /= '') return
+    end do
+
+  end subroutine append_utf8
 
   ! Scan one byte of a number. START_TOKEN passes the first byte with state
   ! set to in_number and number_state set to number_start. A valid byte advances
@@ -1133,7 +1310,7 @@ contains
   ! Finish scanning when COMPLETE_PARSE signals end of input. Emit a pending
   ! number or literal if it is complete, and let EOF terminate a line comment.
   ! In partial-document mode, also allow EOF in a string or block comment.
-  ! Report other unfinished tokens at the supplied EOF position.
+  ! Report unfinished escapes, UTF-8 sequences, and other tokens at EOF.
 
   subroutine scan_eof(this, position, token, allow_partial_document)
 
@@ -1154,9 +1331,17 @@ contains
         this%message = 'Unexpected end of input. Expected "*/" to close the block comment.'
       end if
     case (in_string)
-      if (.not. allow_partial_document) this%message = 'Unexpected end of input. Expected a closing quote.'
+      if (this%utf8_remaining > 0) then
+        this%message = 'Unexpected end of input inside a UTF-8 sequence.'
+      else if (.not. allow_partial_document) then
+        this%message = 'Unexpected end of input. Expected a closing quote.'
+      end if
     case (in_escape)
       this%message = 'Unexpected end of input inside a string escape.'
+    case (in_unicode)
+      this%message = 'Unexpected end of input inside a Unicode escape.'
+    case (expect_low_backslash, expect_low_u)
+      this%message = 'Unexpected end of input. Expected a low surrogate.'
     case (in_literal)
       if (this%literal_matched == this%literal_length) then
         token = this%literal_token
