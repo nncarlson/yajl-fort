@@ -4,21 +4,10 @@
 The yajl_fort module
 ====================
 
-The ``yajl_fort`` module defines an object-oriented Fortran interface to
-the YAJL C library, which is an event-driven parser for JSON data streams.
-`JSON <http://www.json.org/>`_ is an open standard data interchange format.
-It is lightweight, flexible, easy for humans to read and write, and language
-independent.
-
-.. note::
-
-  Unlike most other JSON libraries, YAJL does not provide or impose an
-  in-memory data representation, but instead uses callbacks to accommodate
-  any in-memory representation. The same is true of ``yajl_fort``, being
-  only an interface to YAJL. If you want an in-memory representation (and
-  you most likely do), you may do so using ``yajl_fort``, but you provide
-  the code that defines and populates the in-memory representation using
-  the callbacks according to your specific requirements.
+The ``yajl_fort`` module is an event-driven JSON parser written in
+Fortran 2018. Applications feed it successive input buffers and handle
+events with type-bound callbacks. Callbacks can populate application
+data structures or reject input that violates application rules.
 
 Synopsis
 ========
@@ -43,17 +32,10 @@ Parameters
     ``FYAJL_STATUS_CLIENT_CANCELED``
   * option:
     ``FYAJL_ALLOW_COMMENTS``,
-    ``FYAJL_ALLOW_MULTIPLE_DOCUMENTS``,
-    ``FYAJL_ALLOW_PARTIAL_DOCUMENT``,
+    ``FYAJL_ALLOW_BANG_COMMENTS``,
     ``FYAJL_ALLOW_TRAILING_GARBAGE``,
-    ``FYAJL_DONT_VALIDATE_STRINGS``
-
-Prerequisites
--------------
-The ``yajl_fort`` module uses YAJL version 2.0 or later. The source code for
-this library can be downloaded from https://github.com/lloyd/yajl/releases.
-The library is also available as a standard binary package in all major Linux
-distributions.  See http://lloyd.github.io/yajl/ for additional information.
+    ``FYAJL_ALLOW_TRAILING_COMMAS``,
+    ``FYAJL_ALLOW_LEADING_DECIMAL_POINT``
 
 Parser callback functions
 =========================
@@ -71,20 +53,16 @@ insignificant except in strings. At the outermost level, what is considered
 valid JSON text varies between the several standard documents, and it comes
 down to a matter of agreement between the producer and consumer of the data.
 Originally it was required to be an *object* or *array*, but more recently
-any JSON *value* is considered valid. The YAJL library follows the latter.
+any JSON *value* is considered valid. The parser accepts any top-level value.
 See this `blog post <https://www.mattlunn.me.uk/blog/2014/01/what-is-the-minimum-valid-json/>`_
 for a discussion of the issue, and http://www.json.org for a detailed
 description of the JSON syntax.
 
 The callbacks derived type
 --------------------------
-The C language YAJL parser operates by calling application-defined callback
-functions in response to the various events encountered while parsing the
-input stream.  The callback functions communicate with each other through
-a common, application-defined, context data struct, and a void pointer to
-that data struct is passed to each of the callbacks.  In this Fortran
-interface, this application-defined code/data is implemented by the abstract
-derived type ``fyajl_callbacks``:
+Extend the abstract type ``fyajl_callbacks`` to define the callbacks.
+Its type-bound procedures receive the same object, which can store
+application-defined context between events.
 
 .. code-block:: fortran
 
@@ -121,14 +99,13 @@ The required interfaces for the deferred type bound callback functions are:
      logical, intent(in) :: value
    integer function cb_string(this, value)
      class(fyajl_callbacks) :: this
-     character(*,kind=c_char), intent(in) :: value
+     character(*), intent(in) :: value
 
-The return value of each function must be either of the module parameters
-``FYAJL_CONTINUE_PARSING`` or ``FYAJL_TERMINATE_PARSING``. The latter return
-value will cause the parser to terminate with an error. The module kind
-parameters for integer and real values, ``FYAJL_INTEGER_KIND`` and
-``FYAJL_REAL_KIND``, correspond to C's ``long long`` and ``double``, and are
-dictated by the YAJL library.  The callbacks are invoked as follows:
+Callbacks return ``FYAJL_CONTINUE_PARSING`` or ``FYAJL_TERMINATE_PARSING``.
+Termination stops parsing immediately with ``FYAJL_STATUS_CLIENT_CANCELED``.
+Applications may store their own explanation in the callback object.
+Already delivered events remain in effect. ``FYAJL_INTEGER_KIND`` and
+``FYAJL_REAL_KIND`` are ``int64`` and ``real64`` from ``iso_fortran_env``.
 
 :``start_map``:
     called when a ``{`` is parsed, marking the start of an *object*
@@ -156,142 +133,128 @@ dictated by the YAJL library.  The callbacks are invoked as follows:
 :``null_value``:
     called when the *value* token ``null`` is parsed.
 
+Object members are reported in encounter order, including duplicate keys.
+Strings and keys are delivered with their exact decoded lengths, including
+trailing spaces. Copy a string argument during the callback if the application
+needs it afterward.
+
 Parsing
 =======
-The derived type ``fyajl_parser`` and its type bound procedures implement the
-JSON parser. First, as described in the previous section, an
-application-specific extension of the abstract type ``fyajl_callbacks`` must
-be defined and an instance (here ``callbacks``) of that extension initialized:
+
+Extend ``fyajl_callbacks``, implement its deferred bindings, then create
+a callback object and initialize the parser with it.
 
 .. code-block:: fortran
 
-   type, extends(fyajl_callbacks) :: my_callbacks
-     ! context data defined here
-   contains
-     ! define the deferred type bound procedures
-   end type
    type(my_callbacks), target :: callbacks
-   ! initialize the context data of callbacks as needed
-
-The parser is then initialized by passing the ``callbacks`` object to its
-``init`` subroutine:
-
-.. code-block:: fortran
-
    type(fyajl_parser) :: parser
+   type(fyajl_status) :: stat
+
    call parser%init(callbacks)
-
-Note that proper finalization of the parser object occurs automatically
-when the object is deallocated or otherwise ceases to exist. Finalization
-of the callback object is the responsibility of the application.
-
-Parsing is carried out incrementally via repeated calls to the ``parse``
-method:
-
-.. code-block:: fortran
-
    call parser%parse(buffer, stat)
-     character(kind=c_char), intent(in) :: buffer(:)
-     type(fyajl_status), intent(out) :: stat
+   ! Check stat after each chunk.
+   call parser%complete_parse(stat)
 
-Successive chunks of the JSON text are passed in the ``buffer`` array, and
-the parsing status is returned in ``stat``; see `Error handling`_.
+The application owns the callback object. Declare it with ``target`` and
+keep it alive while the parser uses it. The parser's allocatable storage is
+released automatically. Intrinsic assignment copies parsing state and retains
+a reference to the same callback object. To use separate callback state,
+initialize each parser with its own object. Calls on a single parser must
+not overlap or be made recursively from its callbacks.
 
-After all the JSON text has been fed to the parser, the ``parse_complete``
-method must be called to parse any internally buffered JSON text that
-might remain:
+``buffer`` may be a scalar default-character string or a rank-one array of
+length-one default characters. Chunks may end at any byte, and callers may
+reuse the buffer after each call. An empty buffer has no effect on an
+initialized, active parser.
 
-.. code-block:: fortran
+Call ``complete_parse`` to signal end of input. Completion can deliver a
+final bare number or literal. By default, successful completion requires
+exactly one complete value followed only by whitespace or enabled comments.
+Repeated completion returns the same terminal status. Call ``init`` before starting
+another document after completion, error, or cancellation. Initialization
+also resets all options.
 
-   call parser%parse_complete(stat)
-     type(fyajl_status), intent(out) :: stat
-
-This is required because the parser is stream based and it needs an explicit
-end-of-input signal to force it to parse content at the end of the stream that
-sometimes exists.  The parsing status is returned in ``stat``; see
-`Error handling`_.
-
-The function call ``parser%bytes_consumed()`` returns the number of
-characters consumed from ``buffer`` in the last call to ``parse``.
+``parser%bytes_consumed()`` gives the number of bytes accepted by the scanner
+in the latest ``parse`` call. It includes recognized bytes that led to grammar
+errors or cancellation, such as a closing quote. A rejected lexical byte or
+an unconsumed delimiter is excluded. Completion leaves the latest count in
+place.
 
 Error handling
 --------------
-The ``parse`` and ``parse_complete`` methods return a ``type(fyajl_status)``
-status value, which equals one of the following module parameters:
+
+``parse`` and ``complete_parse`` return a ``type(fyajl_status)`` that can be
+compared with ``==`` and ``/=``.
 
 ``FYAJL_STATUS_OK``
-  No error.
-
+  The call succeeded.
 ``FYAJL_STATUS_ERROR``
-  A parsing error was encountered; use ``fyajl_get_error`` to get
-  information about it.
+  The parser encountered an error.
+``FYAJL_STATUS_CLIENT_CANCELED``
+  A callback returned ``FYAJL_TERMINATE_PARSING``.
 
-``FYAJL_STATUS_CLIENT_CANCELLED``
-  One of the callback procedures returned ``FYAJL_TERMINATE_PARSING``.
-
-The comparison operators ``==`` and ``/=`` are defined for
-``type(fyajl_status)`` values.
-
-Several additional functions (not type bound) are provided for error handling.
-
-.. code-block:: fortran
-
-   fyajl_get_error(parser, verbose, buffer)
-     logical, intent(in) :: verbose
-     character(kind=c_char), intent(in) :: buffer(:)
-
-Returns a character string describing the the error encountered by the parser.
-If ``verbose`` is true, the message will include the portion of the input
-stream where the error occurred together with an arrow pointing to the specific
-character.  The ``buffer`` array should contain the chunk of JSON text
-passed in the last call to ``parse``.
-
-.. code-block:: fortran
-
-   fyajl_status_to_string(code)
-     type(fyajl_status), intent(in) :: code
-
-Returns a character string describing the specified status value ``code``.
+``fyajl_status_to_string(stat)`` describes a status code. Use
+``fyajl_get_error(parser)`` for the parser's diagnostic. It includes a
+message, one-based byte, line and byte column, and a bounded excerpt with a
+caret. EOF errors mark the insertion position. Tabs and control bytes are
+shown as escapes. Non-ASCII display width may differ from the byte column.
+Pass ``verbose=.false.`` for just the message. The legacy third ``buffer``
+argument is optional because source context is retained by the parser.
 
 Parsing options
 ---------------
-The parser supports several options provided by the YAJL library. They are
-set and unset using the ``set_option`` and ``unset_option`` methods after
-the parser has been initialized:
+
+Configure each parser after initialization and before its first nonempty
+input buffer.
 
 .. code-block:: fortran
 
-   call parser%set_option(option)
-   call parser%unset_option(option)
+   call parser%set_option(option, stat)
+   call parser%unset_option(option, stat)
 
-where ``option`` is one of the following module parameters.
-The default for all is unset.
+All extensions default to off. The optional ``stat`` argument reports the
+configuration status. An unsupported option or a late configuration call
+puts the parser in the error state, including when ``stat`` is omitted.
 
 ``FYAJL_ALLOW_COMMENTS``
-  JSON does not allow for comments.  Setting this option causes the
-  parser to ignore javascript style comments in the input stream.  This
-  includes single-line comments that begin with ``//`` and continue
-  to the end of the line.  This is a very useful extention to the JSON
-  standard, but one that is not supported by many JSON parsers.
-``FYAJL_DONT_VALIDATE_STRINGS``
-  By default, the parser verifies that all strings are valid UTF-8.  This
-  option disables this check, resulting in slightly faster parsing.
+  Permit ``//`` line comments and non-nested ``/* ... */`` block comments.
+``FYAJL_ALLOW_BANG_COMMENTS``
+  Permit ``!`` line comments.
 ``FYAJL_ALLOW_TRAILING_GARBAGE``
-  By default, ``parse_complete`` verifies that the entire input text has
-  been consumed and will return an error if it finds otherwise.  Setting this
-  option will disable this check.  This can be useful when parsing an input
-  stream that contains more than one JSON document.  In such scenarios, the
-  ``bytes_consumed`` method is useful for identifying the trailing
-  portion of the input text for subsequent handling.
-``FYAJL_ALLOW_MULTIPLE_DOCUMENTS``
-  An instance of a parser normally expects that the input stream consists
-  of a single JSON document.  Setting this option changes that behavior and
-  allows an instance to parse an input stream containing multiple documents
-  that are separated by whitespace.
-``FYAJL_ALLOW_PARTIAL_DOCUMENT``
-  By default, ``parse_complete`` verifies that the top level *object*
-  is complete; that is, the closing ``}`` has been parsed.  If it finds
-  otherwise it returns an error.  Setting this option disables this check.
+  Stop scanning at the end of the first complete top-level value. Bytes
+  after that value in the same buffer or in later buffers are ignored and
+  excluded from ``bytes_consumed()``. Call ``complete_parse`` as usual.
+``FYAJL_ALLOW_TRAILING_COMMAS``
+  Permit one final comma in a nonempty array or object, such as ``[1,]``.
+``FYAJL_ALLOW_LEADING_DECIMAL_POINT``
+  Permit a decimal point without a preceding digit, as in ``.5``, ``-.5``,
+  and ``.5e-3``.
+
+Comments can appear wherever whitespace is allowed. A line comment ends at
+LF, CRLF, CR, or EOF. CRLF counts as one line ending.
+
+This version rejects ``FYAJL_DONT_VALIDATE_STRINGS``,
+``FYAJL_ALLOW_MULTIPLE_DOCUMENTS``, and
+``FYAJL_ALLOW_PARTIAL_DOCUMENT`` at configuration time.
+
+Encoding, numbers, and limits
+-----------------------------
+
+The parser assumes eight-bit default character storage that preserves input
+bytes. Syntax is recognized using ASCII. The parser decodes the ordinary
+JSON escapes, rejects unescaped control bytes, and reports a specific error
+for Unicode escapes. Literal non-ASCII bytes are passed through without
+UTF-8 validation.
+
+Numbers with a decimal point or exponent use the real callback. Other
+numbers use the integer callback. After syntax validation, the parser uses
+Fortran formatted input for conversion and rejects integer overflow and
+failed or non-finite real conversions. A finite subnormal or zero result from
+underflow is accepted when the compiler's conversion succeeds.
+
+The parser permits up to 4096 nested containers and 64 MiB per decoded
+string, decoded key, or number token. Storage grows with the deepest
+nesting and largest buffered token. Diagnostic source context is bounded.
 
 Examples
 ========
@@ -486,7 +449,7 @@ follow.
      character(:), allocatable :: file
      character :: buffer(64) ! intentionally small buffer for testing
      type(strip_cb), target :: callbacks
-     type(fyajl_parser), target :: parser
+     type(fyajl_parser) :: parser
      type(fyajl_status) :: stat
 
      !! Get the file name from the command line
@@ -522,8 +485,7 @@ follow.
        if (buflen > 0) then
          call parser%parse(buffer(:buflen), stat)
          if (stat /= FYAJL_STATUS_OK) then
-           write(error_unit,'(a)') &
-              fyajl_get_error(parser, .true., buffer(:buflen))
+           write(error_unit,'(a)') fyajl_get_error(parser)
            exit
          end if
        end if
@@ -532,8 +494,7 @@ follow.
        if (ios == iostat_end) then
          call parser%complete_parse(stat)
          if (stat /= FYAJL_STATUS_OK) then
-           write(error_unit,'(a)') &
-              fyajl_get_error(parser, .false., buffer(:buflen))
+           write(error_unit,'(a)') fyajl_get_error(parser)
          end if
          exit
        end if

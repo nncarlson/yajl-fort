@@ -1,13 +1,8 @@
 cmake_minimum_required(VERSION 3.20.2)
 
-project(YAJL-Fort Fortran C)
+project(YAJL-Fort LANGUAGES Fortran)
 
 set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake/")
-
-find_package(YAJL REQUIRED)
-if("${YAJL_VERSION}" VERSION_LESS "2.0.1")
-  message(FATAL_ERROR "ERROR! version 2.0.1 or later of the yajl library is required")
-endif()
 
 # CMake build options
 option(BUILD_HTML "Build HTML documentation (requires Sphinx)" OFF)

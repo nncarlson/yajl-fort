@@ -26,8 +26,8 @@ The derived types and terminology used here adhere closely to that description.
 The abstract type ``json_value`` represents a JSON `value`. The dynamic type
 of a polymorphic instance of this class will be one of these extended types:
 
-:``json_integer``:  stores a JSON *number* without fractional part (P)
-:``json_real``:     stores a JSON *number* with fractional part (P)
+:``json_integer``:  stores a JSON *number* written without a decimal point or exponent (P)
+:``json_real``:     stores a JSON *number* written with a decimal point or exponent (P)
 :``json_string``:   stores a JSON *string* (P)
 :``json_boolean``:  stores a logical for the JSON literals ``true``
                     and ``false`` (P)
@@ -78,6 +78,10 @@ unit opened for unformatted stream input.
 
 The argument ``stat`` returns a nonzero value if an error occurs, and in that
 case ``errmsg`` is assigned an explanatory error message.
+
+Both readers require one complete JSON value. ``json_from_stream`` also
+accepts C and C++ style comments and ignores any data after the top-level
+value.
 
 Examples
 ========
@@ -222,6 +226,6 @@ This produces this error output when run:
 
 .. code-block:: none
 
-   lexical error: invalid string in json text.
-                                    [1,2,foo,3]
-                       (right here) ------^
+   Invalid JSON literal. Expected "false". (line 1, byte column 6, byte 6)
+   [1,2,foo,3]
+        ^

@@ -1,3 +1,7 @@
+add_executable(native-parser native-parser.f90)
+target_link_libraries(native-parser yajl_fort)
+add_test(NAME native-parser COMMAND native-parser)
+
 add_executable(json-strip strip.f90)
 target_link_libraries(json-strip yajl_fort)
 

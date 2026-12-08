@@ -1,4 +1,4 @@
-set(SRC yajl_fort.F90 yajl_ext.c f90_assert.F90 json.F90)
+set(SRC yajl_fort.F90 f90_assert.F90 json.F90)
 set(INC f90_assert.fpp)
 
 set(LIB_MOD_DIR ${CMAKE_CURRENT_BINARY_DIR}/mod_files/)
@@ -14,8 +14,6 @@ target_include_directories(yajl_fort PUBLIC
     PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
 )
-
-target_link_libraries(yajl_fort YAJL::YAJL)
 
 install(TARGETS yajl_fort
         EXPORT  yajl_fort

@@ -1,119 +1,41 @@
 !!
-!! YAJL_FORT -- Fortran bindings to the YAJL library
+!! YAJL_FORT -- Native streaming JSON parser with application callbacks.
 !!
-!! YAJL (Yet Another JSON Library) is a parser for JSON (JavaScript Object
-!! Notation) format data streams.  This module provides a Fortran interface
-!! to the YAJL library.
+!! SPDX-License-Identifier: MIT
 !!
-!! Neil Carlson <neil.n.carlson@gmail.com> 4 July 2011
-!!
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-!!
-!! Copyright (c) 2011, 2013, Neil N. Carlson
-!!
-!! Permission is hereby granted, free of charge, to any person obtaining a
-!! copy of this software and associated documentation files (the "Software"),
-!! to deal in the Software without restriction, including without limitation
-!! the rights to use, copy, modify, merge, publish, distribute, sublicense,
-!! and/or sell copies of the Software, and to permit persons to whom the
-!! Software is furnished to do so, subject to the following conditions:
-!!
-!! The above copyright notice and this permission notice shall be included
-!! in all copies or substantial portions of the Software.
-!!
-!! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-!! IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-!! FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
-!! THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-!! LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-!! FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-!! DEALINGS IN THE SOFTWARE.
-!!
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-!!
-!! IMPLEMENTATION NOTES
-!!
-!!  The C yajl parser operates by calling application-defined callback
-!!  functions in response to the various events encountered while parsing
-!!  the input stream.  The callback functions communicate with each other
-!!  through a common, application-defined, context data struct, and a void
-!!  pointer to that data struct is passed to each of the callbacks.
-!!  In the Fortran interface, this application-defined code/data is naturally
-!!  implemented with an abstract derived type with deferred type-bound
-!!  procedures that are the required callback functions.  Application code
-!!  extends this type, adding the desired context data components and
-!!  providing concrete implementations for the callback functions.
-!!
-!!  Several related problems are encountered when attempting to interface
-!!  this implementation to the C yajl parser.  Creating the parser requires
-!!  the yajl_callbacks struct, whose fields are function pointers to the
-!!  callbacks, and a void pointer to the context data, which in this case
-!!  would be a CLASS(FYAJL_CALLBACKS) variable.  First, the C_FUNLOC
-!!  intrinsic cannot be applied to type-bound procedures, so the Fortran
-!!  callbacks cannot be used directly by the parser.  Second, the C_LOC
-!!  intrinsic cannot be applied to a polymorphic variable, so the Fortran
-!!  context cannot be directly passed to the parser.
-!!
-!!  These obstacles are finessed in the following way.  Fixed module procedures
-!!  defined here are passed to the parser as the callbacks.  These are thin
-!!  wrapper functions that delegate to the actual application-defined callbacks.
-!!  In addition, the CLASS(FYAJL_CALLBACKS) variable is boxed in a simple type,
-!!  and the address of this variable is passed instead as the context.  The
-!!  callbacks can then unbox this received context to recover the actual
-!!  polymorphic context (through which the actual callbacks are accessed too).
-!!  One function of the fixed callback wrappers is to perform this unboxing.
-!!
-
-#include "f90_assert.fpp"
 
 module yajl_fort
 
-  use,intrinsic :: iso_c_binding
+  use, intrinsic :: iso_fortran_env, only: int64, real64
   implicit none
   private
 
-  !! Application code should extend this type with context data components
-  !! and concrete implementations of the callback functions.
+  integer, parameter, public :: FYAJL_TERMINATE_PARSING = 0, FYAJL_CONTINUE_PARSING = 1
+  integer, parameter, public :: FYAJL_INTEGER_KIND = int64, FYAJL_REAL_KIND = real64
+
   type, abstract, public :: fyajl_callbacks
   contains
-    procedure(cb_no_args), deferred :: start_map
-    procedure(cb_no_args), deferred :: end_map
-    procedure(cb_string),  deferred :: map_key
-    procedure(cb_no_args), deferred :: null_value
+    procedure(cb_no_args), deferred :: start_map, end_map, null_value, start_array, end_array
+    procedure(cb_string), deferred :: map_key, string_value
     procedure(cb_logical), deferred :: logical_value
     procedure(cb_integer), deferred :: integer_value
-    procedure(cb_double),  deferred :: double_value
-    procedure(cb_string),  deferred :: string_value
-    procedure(cb_no_args), deferred :: start_array
-    procedure(cb_no_args), deferred :: end_array
+    procedure(cb_double), deferred :: double_value
   end type fyajl_callbacks
 
-  !! Callback return values.
-  integer, parameter, public :: FYAJL_TERMINATE_PARSING = 0
-  integer, parameter, public :: FYAJL_CONTINUE_PARSING  = 1
-
-  !! Integer and real kinds of the data values passed to the callbacks.
-  integer, parameter, public :: FYAJL_INTEGER_KIND = c_long_long
-  integer, parameter, public :: FYAJL_REAL_KIND    = c_double
-
-  !! The required interfaces for the callback functions.  All callbacks return
-  !! an integer status result (above): FYAJL_TERMINATE_PARSING when an error
-  !! occurs that requires the parser to terminate, or FYAJL_CONTINUE_PARSING
-  !! to indicate that parsing should continue normally.
   abstract interface
     integer function cb_no_args (this)
       import fyajl_callbacks
       class(fyajl_callbacks) :: this
     end function
     integer function cb_integer (this, value)
-      import fyajl_callbacks, c_long_long
+      import fyajl_callbacks, FYAJL_INTEGER_KIND
       class(fyajl_callbacks) :: this
-      integer(c_long_long), intent(in) :: value
+      integer(FYAJL_INTEGER_KIND), intent(in) :: value
     end function
     integer function cb_double (this, value)
-      import fyajl_callbacks, c_double
+      import fyajl_callbacks, FYAJL_REAL_KIND
       class(fyajl_callbacks) :: this
-      real(c_double), intent(in) :: value
+      real(FYAJL_REAL_KIND), intent(in) :: value
     end function
     integer function cb_logical (this, value)
       import fyajl_callbacks
@@ -121,645 +43,1186 @@ module yajl_fort
       logical, intent(in) :: value
     end function
     integer function cb_string (this, value)
-      import fyajl_callbacks, c_char
+      import fyajl_callbacks
       class(fyajl_callbacks) :: this
-      character(*,kind=c_char), intent(in) :: value
+      character(*), intent(in) :: value
     end function
   end interface
 
-  !! Interoperable type with the yajl_callbacks struct (yajl_parse.h)
-  !! This will be populated with pointers to the fyajl_* module functions.
-  type, bind(c) :: yajl_callbacks
-    type(c_funptr) :: yajl_null = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_boolean = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_integer = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_double = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_number = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_string = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_start_map = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_map_key = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_end_map = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_start_array = C_NULL_FUNPTR
-    type(c_funptr) :: yajl_end_array = C_NULL_FUNPTR
-  end type yajl_callbacks
-
-  !! Box around a polymorphic callbacks variable.  C_LOC can be applied to
-  !! variables of this type, but not the polymorphic variable it contains.
-  type :: callbacks_box
-    class(fyajl_callbacks), pointer :: callbacks => null()
-  end type
-
-  !! The Fortran yajl parser.  This holds the handle to the C yajl parser
-  !! and provides bindings to the C parser functions as type-bound procedures.
-  !! Note that the callback structure and callback context that are passed
-  !! to the initial parser allocation function (yajl_alloc) are held as data
-  !! components because they need to persist for the lifetime of the parser;
-  !! they are unused otherwise.
-  type, public :: fyajl_parser
-    type(c_ptr) :: handle = C_NULL_PTR  ! handle to the yajl parser
-    type(yajl_callbacks) :: callbacks   ! the callbacks struct passed to yajl_alloc
-    type(callbacks_box) :: ctx          ! the context passed to yajl_alloc
-  contains
-    procedure :: init
-    procedure :: parse
-    procedure :: complete_parse
-    procedure :: set_option
-    procedure :: unset_option
-    procedure :: bytes_consumed
-    final :: fyajl_parser_dealloc
-  end type
-
-  !! Parser yajl_option enum values from yajl_parse.h.
-  enum, bind(c)
-    enumerator :: FYAJL_ALLOW_COMMENTS = 1
-    enumerator :: FYAJL_DONT_VALIDATE_STRINGS = 2
-    enumerator :: FYAJL_ALLOW_TRAILING_GARBAGE = 4
-    enumerator :: FYAJL_ALLOW_MULTIPLE_DOCUMENTS = 8  ! ..._values in yajl_parse.h
-    enumerator :: FYAJL_ALLOW_PARTIAL_DOCUMENT = 16   ! ..._values in yajl_parse.h
-  end enum
-  
-  !! Fortran parser options.  Passed to the set and unset methods.
-  public :: FYAJL_ALLOW_COMMENTS, FYAJL_DONT_VALIDATE_STRINGS, FYAJL_ALLOW_TRAILING_GARBAGE, &
-            FYAJL_ALLOW_MULTIPLE_DOCUMENTS, FYAJL_ALLOW_PARTIAL_DOCUMENT
-
-  !! Parser yajl_status enum values from yajl_parse.h.
-  enum, bind(c)
-    enumerator :: yajl_status_ok, yajl_status_client_canceled, yajl_status_error
-  end enum
-
-  !! Fortran parser return codes.  Wrapping the YAJL status value in a opaque
-  !! derived type solves the potential integer type mismatch problem between C
-  !! and Fortran.  The alternative is to require application code to use C_INT
-  !! kind integers for status values.  The derived type approach seems slightly
-  !! cleaner.  The comparison operators == and /= are defined to allow testing
-  !! of returned status values.
   type, public :: fyajl_status
     private
-    integer(c_int) :: value
+    integer :: value
   contains
-    procedure, private :: fyajl_status_ne
-    generic :: operator(/=) => fyajl_status_ne
-    procedure, private :: fyajl_status_eq
-    generic :: operator(==) => fyajl_status_eq
+    procedure, private :: status_eq, status_ne
+    generic :: operator(==) => status_eq
+    generic :: operator(/=) => status_ne
   end type fyajl_status
-  type(fyajl_status), parameter, public :: &
-      FYAJL_STATUS_OK              = fyajl_status(yajl_status_ok), &
-      FYAJL_STATUS_CLIENT_CANCELED = fyajl_status(yajl_status_client_canceled), &
-      FYAJL_STATUS_ERROR           = fyajl_status(yajl_status_error)
 
-  !! Additional module functions (not type bound)
+  type(fyajl_status), parameter, public :: FYAJL_STATUS_OK = fyajl_status(0), &
+      FYAJL_STATUS_CLIENT_CANCELED = fyajl_status(1), FYAJL_STATUS_ERROR = fyajl_status(2)
   public :: fyajl_get_error, fyajl_status_to_string
 
-  !! INTEROPERABLE INTERFACES TO YAJL 2.0 LIBRARY FUNCTIONS
-  interface
-    function yajl_alloc (callbacks, afs, ctx) result(handle) bind(c)
-      use,intrinsic :: iso_c_binding
-      import yajl_callbacks
-      type(yajl_callbacks) :: callbacks
-      type(c_ptr), value :: afs, ctx
-      type(c_ptr) :: handle
-      end function
-    subroutine yajl_free(handle) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: handle
-      end subroutine
-    !yajl_config is a varargs function, and this 'single argument' declaration
-    !has been found to be non-portable.  See the 'extra' interfaces below for
-    !the replacement.
-    !function yajl_config (handle, option, enable) result(stat) bind(c)
-    !  use,intrinsic :: iso_c_binding
-    !  type(c_ptr), value :: handle
-    !  integer(c_int), value :: option, enable
-    !  integer(c_int) :: stat
-    !  end function
-    function yajl_parse (handle, buffer, length) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: handle
-      character(kind=c_char), intent(in) :: buffer(*)
-      integer(c_size_t), value :: length
-      integer(c_int) :: stat
-      end function
-    function yajl_complete_parse(handle) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: handle
-      integer(c_int) :: stat
-      end function
-    function yajl_status_to_string(code) result(string) bind(c)
-      use,intrinsic :: iso_c_binding
-      integer(c_int), value :: code
-      type(c_ptr) :: string
-      end function
-    function yajl_get_bytes_consumed(handle) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: handle
-      integer(c_size_t) :: yajl_get_bytes_consumed
-      end function
-    function yajl_get_error(handle, verbose, jsonText, jsonTextLength) result(string) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: handle
-      integer(c_int), value :: verbose
-      character(kind=c_char), intent(in) :: jsonText(*)
-      integer(c_size_t), value :: jsonTextLength
-      type(c_ptr) :: string
-      end function
-    subroutine yajl_free_error(handle, str) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: handle
-      type(c_ptr), value :: str
-      end subroutine
-  end interface
+  integer, parameter, public :: FYAJL_ALLOW_COMMENTS = 1, FYAJL_ALLOW_TRAILING_GARBAGE = 4, FYAJL_ALLOW_BANG_COMMENTS = 32, &
+      FYAJL_ALLOW_TRAILING_COMMAS = 64, FYAJL_ALLOW_LEADING_DECIMAL_POINT = 128
+  ! Retain the legacy identifiers so callers can detect unsupported options at run time.
+  integer, parameter, public :: FYAJL_DONT_VALIDATE_STRINGS = 2, &
+      FYAJL_ALLOW_MULTIPLE_DOCUMENTS = 8, FYAJL_ALLOW_PARTIAL_DOCUMENT = 16
 
-  !! INTEROPERABLE INTERFACES TO EXTRA YAJL C FUNCTIONS (yajl_ext.c)
-  interface
-    function yajl_set_option (handle, option) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: handle
-      integer(c_int), value :: option
-      integer(c_int) :: stat
-      end function
-    function yajl_unset_option (handle, option) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: handle
-      integer(c_int), value :: option
-      integer(c_int) :: stat
-      end function
-  end interface
+  integer, parameter :: uninitialized = 0, active = 1, completed = 2, failed = 3, canceled = 4
+  integer, parameter :: root_value = 1, root_end = 2, object_first = 3, object_key = 4, &
+      object_colon = 5, object_value = 6, object_next = 7, array_first = 8, array_value = 9, array_next = 10
 
-  !! The Fortran yajl emitter.  This holds the handle to the C yajl generator
-  !! and provides bindings to the C parser functions as type-bound procedures.
-  !! Note that the callback structure and callback context that are passed
-  !! to the initial parser allocation function (yajl_alloc) are held as data
-  !! components because they need to persist for the lifetime of the parser;
-  !! they are unused otherwise.
-  type, public :: fyajl_emitter
-    type(c_ptr) :: handle = C_NULL_PTR  ! handle to the yajl generator
-  contains
-    procedure :: init => emitter_init
-    procedure, private :: emit_integer
-    procedure, private :: emit_double
-    procedure, private :: emit_logical
-    procedure, private :: emit_string
-    generic :: emit_value => emit_integer, emit_double, emit_logical, emit_string
-    procedure :: emit_map_open
-    procedure :: emit_map_close
-    procedure :: emit_array_open
-    procedure :: emit_array_close
-    procedure :: emit_map_key => emit_string
-    procedure :: get_buffer
-    procedure :: clear_buffer
-    final :: fyajl_emitter_dealloc
+  integer, parameter :: no_token = 0, map_open = 1, map_close = 2, array_open = 3, array_close = 4, &
+      colon = 5, comma = 6, string_token = 7, number_token = 8, null_token = 9, true_token = 10, false_token = 11
+  integer, parameter :: between_tokens = 0, after_slash = 1, line_comment = 2, block_comment = 3, &
+      block_star = 4, in_string = 5, in_escape = 6, in_literal = 7, in_number = 8
+  integer, parameter :: number_start = 1, number_minus = 2, number_zero = 3, number_whole = 4, &
+      number_dot = 5, number_fraction = 6, number_e = 7, number_esign = 8, number_exponent = 9
+
+  integer, parameter :: depth_limit = 4096, token_limit = 64 * 1024 * 1024
+  integer, parameter :: excerpt_radius = 64, history_size = 2 * excerpt_radius
+  character, parameter :: tab = achar(9), lf = achar(10), cr = achar(13), backslash = achar(92)
+
+  type :: source_position
+    integer(int64) :: byte = 1, line = 1, column = 1
   end type
 
-  !! Generator status enum values (yajl_gen_status) from yajl_gen.h
-  enum, bind(c)
-    enumerator :: yajl_gen_status_ok = 0
-    enumerator :: yajl_gen_keys_must_be_strings
-    enumerator :: yajl_max_depth_exceeded
-    enumerator :: yajl_gen_in_error_state
-    enumerator :: yajl_gen_generation_complete
-    enumerator :: yajl_gen_invalid_number
-    enumerator :: yajl_gen_no_buf
-    enumerator :: yajl_gen_invalid_string
-  end enum
-
-  !! Fortran generator return codes.  Could just have used the yajl_gen_*
-  !! values directly, but decided to wrap them in an opaque type and provide
-  !! specific parameter values of this type that can be used in == and /=
-  !! comparisons.
-  type, public :: fyajl_gen_status
-    private
-    integer(c_int) :: value
+  ! The scanner holds the state needed to turn a stream of bytes into JSON tokens.
+  ! It can resume a partial token or comment in the next input buffer. Its reusable
+  ! text buffer holds decoded string contents or the original spelling of a number.
+  type :: scanner
+    integer :: state = between_tokens
+    logical :: allow_comments = .false., allow_bang_comments = .false., allow_leading_point = .false.
+    logical :: newline_pending = .false., token_after_newline = .false.
+    type(source_position) :: token_start
+    character(:), allocatable :: text  ! reusable token buffer
+    integer :: length = 0, number_state = number_start
+    character(5) :: literal = ''
+    integer :: literal_length = 0, literal_matched = 0, literal_token = no_token
+    ! Scanner routines expect a blank message on entry. A nonblank message
+    ! signals an error and causes the parser to stop scanning.
+    character(128) :: message = ''
+    type(source_position) :: error_at
   contains
-    procedure, private :: fyajl_gen_status_ne
-    generic :: operator(/=) => fyajl_gen_status_ne
-    procedure, private :: fyajl_gen_status_eq
-    generic :: operator(==) => fyajl_gen_status_eq
-  end type fyajl_gen_status
-  type(fyajl_gen_status), parameter, public :: &
-      FYAJL_GEN_STATUS_OK            = fyajl_gen_status(yajl_gen_status_ok), &
-      FYAJL_GEN_KEYS_MUST_BE_STRINGS = fyajl_gen_status(yajl_gen_keys_must_be_strings), &
-      FYAJL_MAX_DEPTH_EXCEEDED       = fyajl_gen_status(yajl_max_depth_exceeded), &
-      FYAJL_GEN_IN_ERROR_STATE       = fyajl_gen_status(yajl_gen_in_error_state), &
-      FYAJL_GEN_GENERATION_COMPLETE  = fyajl_gen_status(yajl_gen_generation_complete), &
-      FYAJL_GEN_INVALID_NUMBER       = fyajl_gen_status(yajl_gen_invalid_number), &
-      FYAJL_GEN_NO_BUF               = fyajl_gen_status(yajl_gen_no_buf), &
-      FYAJL_GEN_INVALID_STRING       = fyajl_gen_status(yajl_gen_invalid_string)
+    procedure :: scan_byte, scan_eof
+    procedure :: start_token, scan_string, scan_number, finish_number, is_delimiter
+    procedure :: append_byte, grow_text
+  end type
 
-  interface
-    function yajl_gen_alloc(allocFuncs) result(handle) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: allocFuncs
-      type(c_ptr) :: handle
-      end function
-    subroutine yajl_gen_free(handle) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: handle
-      end subroutine
-    !function yajl_gen_config(g, opt, ...) result(stat) bind(c)
-    !  use,intrinsic :: iso_c_binding
-    !  type(c_ptr), value :: g
-    !  integer(c_int) :: stat
-    !  end function
-    function yajl_gen_integer(hand, number) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      integer(c_long_long), value :: number
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_double(hand, number) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      real(c_double), value :: number
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_number(hand, num, len) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      character(kind=c_char), intent(in) :: num(*)
-      integer(c_size_t), value :: len
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_string(hand, str, len) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      character(kind=c_char), intent(in) :: str(*)
-      integer(c_size_t), value :: len
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_null(hand) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_bool(hand, boolean) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      integer(c_int), value :: boolean
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_map_open(hand) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_map_close(hand) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_array_open(hand) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_array_close(hand) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      integer(c_int) :: stat
-      end function
-    function yajl_gen_get_buf(hand, buf, len) result(stat) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      type(c_ptr), intent(out) :: buf
-      integer(c_size_t), intent(out) :: len
-      integer(c_int) :: stat
-      end function
-    subroutine yajl_gen_clear(hand) bind(c)
-      use,intrinsic :: iso_c_binding
-      type(c_ptr), value :: hand
-      end subroutine
-  end interface
+  type, public :: fyajl_parser
+    private
+    class(fyajl_callbacks), pointer :: callbacks => null()
+    integer :: state = uninitialized
+    logical :: started = .false., allow_trailing_commas = .false.
+    logical :: allow_trailing_garbage = .false.
+    type(scanner) :: lexer
+    integer :: root = root_value
+    integer, allocatable :: stack(:)
+    integer :: depth = 0, used = 0
+    type(source_position) :: position, error_at
+    logical :: previous_cr = .false.
+    character :: history(history_size) = ' '
+    character(128) :: message = ''
+    character(8 * excerpt_radius + 8) :: excerpt = ''
+    integer :: excerpt_length = 0, caret_offset = 0
+  contains
+    procedure :: init, complete_parse, set_option, unset_option, bytes_consumed
+    procedure, private :: parse_string, parse_array
+    generic :: parse => parse_string, parse_array
+  end type
 
 contains
 
-  subroutine init (this, callbacks)
-    class(fyajl_parser), intent(out), target :: this
+  subroutine init(this, callbacks)
+    class(fyajl_parser), intent(out) :: this
     class(fyajl_callbacks), intent(in), target :: callbacks
-    !! Define the YAJL C callback structure
-    this%callbacks%yajl_null = c_funloc(fyajl_null)
-    this%callbacks%yajl_boolean = c_funloc(fyajl_boolean)
-    this%callbacks%yajl_integer = c_funloc(fyajl_integer)
-    this%callbacks%yajl_double = c_funloc(fyajl_double)
-    this%callbacks%yajl_number = C_NULL_FUNPTR  ! we don't want this
-    this%callbacks%yajl_string = c_funloc(fyajl_string)
-    this%callbacks%yajl_start_map = c_funloc(fyajl_start_map)
-    this%callbacks%yajl_map_key = c_funloc(fyajl_map_key)
-    this%callbacks%yajl_end_map = c_funloc(fyajl_end_map)
-    this%callbacks%yajl_start_array = c_funloc(fyajl_start_array)
-    this%callbacks%yajl_end_array = c_funloc(fyajl_end_array)
-    !! Define the context that gets passed to the yajl callback functions.
-    this%ctx%callbacks => callbacks
-    !! Create the yajl parser object.
-    this%handle = yajl_alloc(this%callbacks, C_NULL_PTR, c_loc(this%ctx))
+    this%callbacks => callbacks
+    this%state = active
   end subroutine
 
-  subroutine set_option (this, option)
-    class(fyajl_parser), intent(in) :: this
-    integer(c_int), intent(in) :: option
-    integer :: stat
-    stat = yajl_set_option(this%handle, option) ! ignore return code
-  end subroutine
-
-  subroutine unset_option (this, option)
-    class(fyajl_parser), intent(in) :: this
-    integer(c_int), intent(in) :: option
-    integer :: stat
-    stat = yajl_unset_option(this%handle, option) ! ignore return code
-  end subroutine
-
-  subroutine parse (this, buffer, stat)
+  subroutine set_option(this, option, stat)
     class(fyajl_parser), intent(inout) :: this
-    character(kind=c_char), intent(in) :: buffer(:)
-    type(fyajl_status), intent(out) :: stat
-    stat%value = yajl_parse(this%handle, buffer, int(size(buffer),kind=c_size_t))
+    integer, intent(in) :: option
+    type(fyajl_status), intent(out), optional :: stat
+    call configure(this, option, .true., stat)
   end subroutine
 
-  subroutine complete_parse (this, stat)
-    class(fyajl_parser), intent(in) :: this
+  subroutine unset_option(this, option, stat)
+    class(fyajl_parser), intent(inout) :: this
+    integer, intent(in) :: option
+    type(fyajl_status), intent(out), optional :: stat
+    call configure(this, option, .false., stat)
+  end subroutine
+
+  subroutine configure(this, option, enable, stat)
+
+    class(fyajl_parser), intent(inout) :: this
+    integer, intent(in) :: option
+    logical, intent(in) :: enable
+    type(fyajl_status), intent(out), optional :: stat
+
+    if (present(stat)) stat = FYAJL_STATUS_ERROR
+    if (this%state == failed .or. this%state == canceled) return
+    if (this%state == uninitialized) then
+      call fail(this, 'Initialize the parser before configuring it.', this%position)
+    else if (this%state /= active .or. this%started) then
+      call fail(this, 'Set parser options before supplying input.', this%position)
+    else
+      select case (option)
+      case (FYAJL_ALLOW_COMMENTS)
+        this%lexer%allow_comments = enable
+      case (FYAJL_ALLOW_TRAILING_GARBAGE)
+        this%allow_trailing_garbage = enable
+      case (FYAJL_ALLOW_BANG_COMMENTS)
+        this%lexer%allow_bang_comments = enable
+      case (FYAJL_ALLOW_TRAILING_COMMAS)
+        this%allow_trailing_commas = enable
+      case (FYAJL_ALLOW_LEADING_DECIMAL_POINT)
+        this%lexer%allow_leading_point = enable
+      case default
+        call fail(this, 'Unsupported parser option.', this%position)
+      end select
+    end if
+    if (this%state == failed) then
+      call capture_excerpt(this, '', .false.)
+    else if (present(stat)) then
+      stat = FYAJL_STATUS_OK
+    end if
+
+  end subroutine configure
+
+  subroutine parse_string(this, buffer, stat)
+    class(fyajl_parser), intent(inout) :: this
+    character(*), intent(in) :: buffer
     type(fyajl_status), intent(out) :: stat
-    stat%value = yajl_complete_parse(this%handle)
+    ! Sequence association views the scalar string as length-one characters.
+    call parse_input(this, len(buffer, kind=int64), buffer, stat)
+  end subroutine
+
+  subroutine parse_array(this, buffer, stat)
+    class(fyajl_parser), intent(inout) :: this
+    character, intent(in) :: buffer(:)
+    type(fyajl_status), intent(out) :: stat
+    call parse_input(this, size(buffer, kind=int64), buffer, stat)
+  end subroutine
+
+  ! Parse one buffer for either PARSE_STRING or PARSE_ARRAY. Retain scanner
+  ! and grammar state across calls so tokens and containers can span buffers.
+  ! Return the parser status in STAT. BYTES_CONSUMED gives the number of bytes
+  ! consumed from this buffer. COMPLETE_PARSE signals the end of input.
+  !
+  ! Parser state   Meaning
+  ! uninitialized  Initial state before INIT.
+  ! active         Ready to scan input after INIT.
+  ! completed      COMPLETE_PARSE finished successfully.
+  ! failed         The parser recorded an error.
+  ! canceled       A callback requested that parsing stop.
+
+  subroutine parse_input(this, length, buffer, stat)
+
+    class(fyajl_parser), intent(inout) :: this
+    integer(int64), intent(in) :: length
+    character, intent(in) :: buffer(length)
+    type(fyajl_status), intent(out) :: stat
+
+    integer(int64) :: i
+    integer :: token, count, k
+    logical :: consumed
+    character :: byte
+    character(excerpt_radius) :: following
+
+    this%used = 0
+
+    ! Require an active parser before scanning any input.
+    select case (this%state)
+    case (failed, canceled)
+      stat = current_status(this)
+      return
+    case (uninitialized, completed)
+      call fail(this, 'Initialize the parser before supplying input.', this%position)
+      call capture_excerpt(this, '', .false.)
+      stat = FYAJL_STATUS_ERROR
+      return
+    end select
+
+    ! Guard both byte counters against overflow on extremely large inputs.
+    if (length > huge(this%used)) then
+      call fail(this, 'Input buffer exceeds the per-call byte limit.', this%position)
+    else if (length > huge(this%position%byte) - this%position%byte) then
+      call fail(this, 'Input exceeds the source position range.', this%position)
+    end if
+
+    if (length > 0) this%started = .true.  ! disable parser option changes
+
+    ! Scan the buffer one byte at a time. Advance only when SCAN_BYTE
+    ! consumes the byte, so a delimiter that completes a token can be
+    ! scanned again. Pass each complete token to ACCEPT_TOKEN to check
+    ! the grammar and dispatch any applicable callback. Stop at the end
+    ! of the buffer, on an error, or when a callback cancels parsing.
+    ! With trailing garbage enabled, stop as soon as the top-level value ends.
+
+    do while (int(this%used, int64) < length .and. this%state == active)
+      if (this%allow_trailing_garbage .and. this%root == root_end .and. this%depth == 0) exit
+      i = int(this%used, int64) + 1
+      byte = buffer(i)
+      call this%lexer%scan_byte(byte, this%position, token, consumed, &
+          this%allow_trailing_garbage .and. this%root == root_value)
+      if (consumed) then
+        call remember_byte(this, byte)  ! update the circular history and source position
+        this%used = this%used + 1
+      end if
+      if (this%lexer%message /= '') then
+        call fail(this, this%lexer%message, this%lexer%error_at)
+      else if (token /= no_token) then
+        call accept_token(this, token)
+      end if
+    end do
+
+    if (this%state /= active) then  ! prepare diagnostic context after an error or cancellation
+      count = int(min(int(excerpt_radius, int64), length - this%used, huge(this%position%byte) - this%position%byte))
+      i = int(this%used, int64)
+      do k = 1, count
+        following(k:k) = buffer(i+k)
+      end do
+      call capture_excerpt(this, following(:count), length - this%used > count)
+    end if
+
+    stat = current_status(this)
+
+  end subroutine parse_input
+
+  integer function bytes_consumed(this)
+    class(fyajl_parser), intent(in) :: this
+    bytes_consumed = this%used
+  end function
+
+  ! Signal end of input to SCAN_EOF and pass any final token to ACCEPT_TOKEN.
+  ! Mark the parser completed once a top-level value has been accepted and
+  ! all containers are closed. Report unfinished input as an error.
+  ! For a completed, failed, or canceled parser, return its existing status.
+
+  subroutine complete_parse(this, stat)
+
+    class(fyajl_parser), intent(inout) :: this
+    type(fyajl_status), intent(out) :: stat
+
+    integer :: token
+
+    select case (this%state)
+    case (active)
+      call this%lexer%scan_eof(this%position, token)
+      if (this%lexer%message /= '') then
+        call fail(this, this%lexer%message, this%lexer%error_at)
+      else if (token /= no_token) then
+        call accept_token(this, token)
+      end if
+      if (this%state == active) then
+        if (this%depth /= 0) then
+          call fail(this, 'Unexpected end of input. ' // expected_input(this%stack(this%depth)), this%position)
+        else if (this%root == root_value) then
+          call fail(this, 'Unexpected end of input. Expected a JSON value.', this%position)
+        else
+          this%state = completed
+        end if
+      end if
+      if (this%state /= completed) call capture_excerpt(this, '', .false.)
+    case (uninitialized)
+      call fail(this, 'Initialize the parser before completing it.', this%position)
+      call capture_excerpt(this, '', .false.)
+    end select
+
+    stat = current_status(this)
+
   end subroutine complete_parse
 
-  integer function bytes_consumed (this)
+  ! Map parser states to public status codes and provide comparisons and
+  ! short descriptions for those codes. Both active and completed map to
+  ! FYAJL_STATUS_OK. FYAJL_GET_ERROR provides the input-specific diagnostic.
+
+  type(fyajl_status) function current_status(this) result(stat)
     class(fyajl_parser), intent(in) :: this
-    bytes_consumed = yajl_get_bytes_consumed(this%handle)
-  end function bytes_consumed
+    select case (this%state)
+    case (active, completed)
+      stat = FYAJL_STATUS_OK
+    case (canceled)
+      stat = FYAJL_STATUS_CLIENT_CANCELED
+    case default
+      stat = FYAJL_STATUS_ERROR
+    end select
+  end function
 
-  subroutine fyajl_parser_dealloc (this)
-    type(fyajl_parser) :: this
-    if (c_associated(this%handle)) call yajl_free (this%handle)
-    this%handle = C_NULL_PTR
-  end subroutine fyajl_parser_dealloc
+  pure logical function status_eq(this, other)
+    class(fyajl_status), intent(in) :: this
+    type(fyajl_status), intent(in) :: other
+    status_eq = this%value == other%value
+  end function
 
-  !! Returns the descriptive string for an error code.
+  pure logical function status_ne(this, other)
+    class(fyajl_status), intent(in) :: this
+    type(fyajl_status), intent(in) :: other
+    status_ne = .not. status_eq(this, other)
+  end function
+
   function fyajl_status_to_string(code) result(string)
     type(fyajl_status), intent(in) :: code
-    character(len=:), allocatable :: string
-    string = f_string_pointer (yajl_status_to_string(code%value))
-  end function fyajl_status_to_string
+    character(:), allocatable :: string
+    select case (code%value)
+    case (FYAJL_STATUS_OK%value)
+      string = 'ok'
+    case (FYAJL_STATUS_CLIENT_CANCELED%value)
+      string = 'client canceled parsing'
+    case (FYAJL_STATUS_ERROR%value)
+      string = 'parse error'
+    case default
+      string = 'unknown status'
+    end select
+  end function
 
-  !! Returns an error string describing the state of the parser.
-  function fyajl_get_error (this, verbose, buffer) result(string)
-    class(fyajl_parser), intent(in) :: this
-    logical, intent(in) :: verbose
-    character(kind=c_char), intent(in) :: buffer(:)
-    character(:,kind=c_char), allocatable :: string
-    type(c_ptr) :: cptr
-    if (verbose) then
-      cptr = yajl_get_error(this%handle, 1_c_int, buffer, int(size(buffer),kind=c_size_t))
-    else
-      cptr = yajl_get_error(this%handle, 0_c_int, buffer, int(size(buffer),kind=c_size_t))
+  ! Check a complete scanner token against the top stack frame, or the root
+  ! state at depth zero. Advance the enclosing state before pushing a new
+  ! container frame.
+  !
+  ! State          Expected input
+  ! root_value     Top-level value.
+  ! root_end       End of input.
+  ! object_first   String key or "}" for an empty object.
+  ! object_key     String key after a comma.
+  ! object_colon   ":" after a key.
+  ! object_value   Value after a colon.
+  ! object_next    "," or "}" after a value.
+  ! array_first    Value or "]" for an empty array.
+  ! array_value    Value after a comma.
+  ! array_next     "," or "]" after a value.
+  !
+  ! The trailing-comma option also allows "}" in object_key and "]" in array_value.
+  !
+  ! Commas and colons advance the grammar without a callback. Dispatch the
+  ! remaining accepted tokens, marking strings in key position as object keys.
+  ! DISPATCH can fail on numeric conversion or stop on callback cancellation.
+
+  subroutine accept_token(this, token)
+
+    class(fyajl_parser), intent(inout) :: this
+    integer, intent(in) :: token
+
+    integer :: expected
+    logical :: key
+
+    expected = this%root
+    if (this%depth > 0) expected = this%stack(this%depth)
+    key = .false.
+
+    select case (token)
+    case (colon)
+      if (expected == object_colon) then
+        this%stack(this%depth) = object_value
+        return
+      end if
+      call unexpected_token(this, expected)
+      return
+
+    case (comma)
+      select case (expected)
+      case (object_next)
+        this%stack(this%depth) = object_key
+      case (array_next)
+        this%stack(this%depth) = array_value
+      case default
+        call unexpected_token(this, expected)
+      end select
+      return
+
+    case (map_close)
+      if (expected == object_first .or. expected == object_next .or. &
+          (expected == object_key .and. this%allow_trailing_commas)) then
+        this%depth = this%depth - 1
+      else
+        call unexpected_token(this, expected)
+      end if
+
+    case (array_close)
+      if (expected == array_first .or. expected == array_next .or. &
+          (expected == array_value .and. this%allow_trailing_commas)) then
+        this%depth = this%depth - 1
+      else
+        call unexpected_token(this, expected)
+      end if
+
+    case default
+      key = token == string_token .and. (expected == object_first .or. expected == object_key)
+      if (key) then
+        this%stack(this%depth) = object_colon
+      else
+        select case (expected)
+        case (root_value)
+          this%root = root_end
+        case (object_value)
+          this%stack(this%depth) = object_next
+        case (array_first, array_value)
+          this%stack(this%depth) = array_next
+        case default
+          call unexpected_token(this, expected)
+        end select
+        if (this%state /= active) return
+        if (token == map_open) call push_frame(this, object_first)
+        if (token == array_open) call push_frame(this, array_first)
+      end if
+    end select
+
+    if (this%state == active) call dispatch(this, token, key)
+
+  end subroutine accept_token
+
+  ! Push the initial grammar state for a newly opened array or object.
+  ! Grow the stack as needed up to depth_limit. A depth or allocation error
+  ! is reported at the opening token, before the stack depth changes.
+  ! ACCEPT_TOKEN pops a frame by decrementing depth when a container closes,
+  ! leaving the allocated stack available for reuse.
+
+  subroutine push_frame(this, frame)
+
+    class(fyajl_parser), intent(inout) :: this
+    integer, intent(in) :: frame
+    integer, allocatable :: stack(:)
+    integer :: capacity, ios
+
+    if (this%depth == depth_limit) then
+      call fail(this, 'JSON nesting depth exceeds the parser limit.', this%lexer%token_start)
+      return
     end if
-    string = f_string_pointer(cptr)
-    call yajl_free_error (this%handle, cptr)
+
+    capacity = 0
+    if (allocated(this%stack)) capacity = size(this%stack)
+    if (this%depth == capacity) then
+      allocate(stack(min(depth_limit, max(16, 2*capacity))), stat=ios)
+      if (ios /= 0) then
+        call fail(this, 'Unable to allocate JSON nesting storage.', this%lexer%token_start)
+        return
+      end if
+      if (this%depth > 0) stack(:this%depth) = this%stack(:this%depth)
+      call move_alloc(stack, this%stack)
+    end if
+
+    this%depth = this%depth + 1
+    this%stack(this%depth) = frame
+
+  end subroutine push_frame
+
+  ! Invoke the callback for a token accepted by ACCEPT_TOKEN. The key flag
+  ! selects the object-key callback for a string. Convert number text to an
+  ! integer or real according to the final number state before invoking its
+  ! callback. Report conversion errors and callback cancellation at the token start.
+
+  subroutine dispatch(this, token, key)
+
+    class(fyajl_parser), intent(inout) :: this
+    integer, intent(in) :: token
+    logical, intent(in) :: key
+
+    integer :: code, ios
+    integer(FYAJL_INTEGER_KIND) :: integer_value
+    real(FYAJL_REAL_KIND) :: real_value
+
+    select case (token)
+    case (map_open)
+      code = this%callbacks%start_map()
+    case (map_close)
+      code = this%callbacks%end_map()
+    case (array_open)
+      code = this%callbacks%start_array()
+    case (array_close)
+      code = this%callbacks%end_array()
+    case (null_token)
+      code = this%callbacks%null_value()
+    case (true_token, false_token)
+      code = this%callbacks%logical_value(token == true_token)
+    case (string_token)
+      if (key) then
+        code = this%callbacks%map_key(this%lexer%text(:this%lexer%length))
+      else
+        code = this%callbacks%string_value(this%lexer%text(:this%lexer%length))
+      end if
+    case (number_token)
+      if (this%lexer%number_state == number_zero .or. this%lexer%number_state == number_whole) then
+        read(this%lexer%text(:this%lexer%length), *, iostat=ios) integer_value
+        if (ios /= 0) then
+          call fail(this, 'JSON integer is outside the signed 64-bit range.', this%lexer%token_start)
+          return
+        end if
+        code = this%callbacks%integer_value(integer_value)
+      else
+        call convert_real(this%lexer%text(:this%lexer%length), real_value, ios)
+        if (ios /= 0) then
+          call fail(this, 'JSON real is outside the supported range or cannot be converted.', this%lexer%token_start)
+          return
+        end if
+        code = this%callbacks%double_value(real_value)
+      end if
+    case default
+      return
+    end select
+
+    if (code == FYAJL_TERMINATE_PARSING) then
+      this%state = canceled
+      this%message = 'Client canceled parsing.'
+      this%error_at = this%lexer%token_start
+    end if
+
+  end subroutine dispatch
+
+  ! Convert a syntax-checked number token with an internal READ. Mask the
+  ! supported overflow, underflow, and inexact traps during conversion so the
+  ! parser can handle failures. Return a nonzero ios if the READ fails or the
+  ! result is nonfinite. Restore the caller's IEEE modes and flags before
+  ! returning to DISPATCH.
+
+  subroutine convert_real(text, value, ios)
+
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    use, intrinsic :: ieee_exceptions, only: ieee_status_type, ieee_get_status, ieee_set_status, &
+        ieee_support_halting, ieee_set_halting_mode, ieee_overflow, ieee_underflow, ieee_inexact
+
+    character(*), intent(in) :: text
+    real(FYAJL_REAL_KIND), intent(out) :: value
+    integer, intent(out) :: ios
+
+    type(ieee_status_type) :: saved
+
+    call ieee_get_status(saved)
+    if (ieee_support_halting(ieee_overflow)) call ieee_set_halting_mode(ieee_overflow, .false.)
+    if (ieee_support_halting(ieee_underflow)) call ieee_set_halting_mode(ieee_underflow, .false.)
+    if (ieee_support_halting(ieee_inexact)) call ieee_set_halting_mode(ieee_inexact, .false.)
+    read(text, *, iostat=ios) value
+    if (ios == 0) then
+      if (.not. ieee_is_finite(value)) ios = 1
+    end if
+    call ieee_set_status(saved)
+
+  end subroutine convert_real
+
+  ! UNEXPECTED_TOKEN uses EXPECTED_INPUT to describe what the grammar
+  ! expected and reports the error at the start of the offending token.
+  ! FAIL records the failed state, message, and source position.
+  ! CAPTURE_EXCERPT later uses that position to prepare the caret display.
+
+  subroutine unexpected_token(this, expected)
+    class(fyajl_parser), intent(inout) :: this
+    integer, intent(in) :: expected
+    call fail(this, expected_input(expected), this%lexer%token_start)
+  end subroutine
+
+  function expected_input(expected) result(message)
+    integer, intent(in) :: expected
+    character(64) :: message
+    select case (expected)
+    case (root_end)
+      message = 'Unexpected input after the top-level JSON value.'
+    case (object_first)
+      message = 'Expected an object key or "}".'
+    case (object_key)
+      message = 'Expected an object key after ",".'
+    case (object_colon)
+      message = 'Expected ":" after the object key.'
+    case (object_next)
+      message = 'Expected "," or "}" after the object value.'
+    case (array_first)
+      message = 'Expected an array value or "]".'
+    case (array_next)
+      message = 'Expected "," or "]" after the array value.'
+    case default
+      message = 'Expected a JSON value.'
+    end select
+  end function expected_input
+
+  subroutine fail(this, message, position)
+    class(fyajl_parser), intent(inout) :: this
+    character(*), intent(in) :: message
+    type(source_position), intent(in) :: position
+    this%state = failed
+    this%message = message
+    this%error_at = position
+  end subroutine
+
+  ! The circular history retains the last HISTORY_SIZE consumed bytes across
+  ! input buffers so error excerpts can include preceding context.
+  ! HISTORY_SLOT maps an absolute byte position to a slot for both writing
+  ! and reading. REMEMBER_BYTE overwrites the oldest byte when the history
+  ! is full.
+
+  pure integer function history_slot(offset)
+    integer(int64), intent(in) :: offset
+    history_slot = 1 + int(modulo(offset - 1, int(history_size, int64)))
+  end function
+
+  ! Store the consumed byte in the history slot for its current position,
+  ! then update the byte offset, line, and byte column for the next input byte.
+  ! Remember whether the byte was a CR so a following LF counts as part of
+  ! the same line break even across input buffers.
+
+  subroutine remember_byte(this, byte)
+
+    class(fyajl_parser), intent(inout) :: this
+    character, intent(in) :: byte
+
+    this%history(history_slot(this%position%byte)) = byte
+    this%position%byte = this%position%byte + 1
+    select case (byte)
+    case (cr)
+      this%position%line = this%position%line + 1
+      this%position%column = 1
+    case (lf)
+      if (.not. this%previous_cr) this%position%line = this%position%line + 1
+      this%position%column = 1
+    case default
+      this%position%column = this%position%column + 1
+    end select
+    this%previous_cr = byte == cr
+
+  end subroutine remember_byte
+
+  ! Retrieve a byte by its absolute input position. Positions before the
+  ! next input byte refer to the circular history. The next byte and any
+  ! later bytes come from FOLLOWING, the unconsumed input for the excerpt.
+  ! The requested position must be within the retained history or FOLLOWING.
+
+  pure character function source_byte(this, offset, following)
+    class(fyajl_parser), intent(in) :: this
+    integer(int64), intent(in) :: offset
+    character(*), intent(in) :: following
+    integer :: i
+    if (offset < this%position%byte) then
+      source_byte = this%history(history_slot(offset))
+    else
+      i = int(offset - this%position%byte) + 1
+      source_byte = following(i:i)
+    end if
+  end function
+
+  ! Build a bounded excerpt around the recorded error position. For errors
+  ! reported at a token's start, the caret marks its first byte as long as
+  ! that byte is still in the history. If the recorded position predates
+  ! the retained history, move it to the current input position.
+  !
+  ! Read context from the circular history and the unconsumed input in
+  ! FOLLOWING. Stop at line breaks and mark omitted context with ellipses.
+  ! Compute the caret offset in the rendered excerpt, accounting for
+  ! escaped control bytes.
+
+  subroutine capture_excerpt(this, following, more)
+
+    class(fyajl_parser), intent(inout) :: this
+    character(*), intent(in) :: following
+    logical, intent(in) :: more
+
+    integer(int64) :: oldest, available_end, left, right, i
+    integer :: n
+    logical :: truncate_right
+    character :: byte
+    character(4) :: rendered
+
+    oldest = max(1_int64, this%position%byte - history_size)
+    available_end = this%position%byte + len(following)
+    if (this%error_at%byte < oldest) this%error_at = this%position
+
+    left = this%error_at%byte
+    do while (left > oldest .and. this%error_at%byte - left < excerpt_radius)
+      if (is_newline(source_byte(this, left - 1, following))) exit
+      left = left - 1
+    end do
+
+    right = this%error_at%byte
+    do while (right < available_end .and. right - this%error_at%byte < excerpt_radius)
+      if (is_newline(source_byte(this, right, following))) exit
+      right = right + 1
+    end do
+
+    truncate_right = more
+    if (right < available_end) truncate_right = .not. is_newline(source_byte(this, right, following))
+
+    this%excerpt_length = 0
+    if (this%error_at%byte - left < this%error_at%column - 1) then
+      this%excerpt(:3) = '...'
+      this%excerpt_length = 3
+    end if
+
+    this%caret_offset = this%excerpt_length
+    do i = left, right - 1
+      byte = source_byte(this, i, following)
+      n = 1
+      if (byte == tab) then
+        rendered = backslash // 't'
+        n = 2
+      else if (iachar(byte) < 32 .or. iachar(byte) == 127) then
+        write(rendered, '(2a,z2.2)') backslash, 'x', iachar(byte)
+        n = 4
+      else
+        rendered = byte
+      end if
+      this%excerpt(this%excerpt_length+1:this%excerpt_length+n) = rendered(:n)
+      this%excerpt_length = this%excerpt_length + n
+      if (i < this%error_at%byte) this%caret_offset = this%caret_offset + n
+    end do
+
+    if (truncate_right) then
+      this%excerpt(this%excerpt_length+1:this%excerpt_length+3) = '...'
+      this%excerpt_length = this%excerpt_length + 3
+    end if
+
+  end subroutine capture_excerpt
+
+  ! Return the recorded error or cancellation message, or an empty string
+  ! if there is no message. By default, include the input location, saved
+  ! excerpt, and caret. Set VERBOSE to .false. to return only the message.
+
+  function fyajl_get_error(this, verbose, buffer) result(string)
+
+    class(fyajl_parser), intent(in) :: this
+    logical, intent(in), optional :: verbose
+    ! The parser retains source context. This argument is accepted for old callers.
+    character, intent(in), optional :: buffer(:)
+
+    character(:), allocatable :: string
+    character(96) :: location
+
+    string = trim(this%message)
+    if (string == '') return
+    if (present(verbose)) then
+      if (.not. verbose) return
+    end if
+    write(location, '(" (line ",i0,", byte column ",i0,", byte ",i0,")")') &
+        this%error_at%line, this%error_at%column, this%error_at%byte
+    string = string // trim(location) // lf // this%excerpt(:this%excerpt_length) // lf // &
+        repeat(' ', this%caret_offset) // '^'
+
   end function fyajl_get_error
 
-  !! Auxillary function that converts a C string pointer to a Fortran character pointer.
-  function f_string_pointer (cptr) result(fptr)
-    type(c_ptr), intent(in) :: cptr
-    character(:,kind=c_char), pointer :: fptr
-    interface ! to strlen from the standard C library
-      function strlen(s) result(len) bind(c)
-        use,intrinsic :: iso_c_binding
-        type(c_ptr), value :: s
-        integer(c_size_t) :: len
-      end function
-    end interface
-    fptr => f_string_pointer_aux (cptr, strlen(cptr))
-    !! An alternative that avoids using strlen from the standard C library.
-    !character(kind=c_char), pointer :: s(:)
-    !integer :: n
-    !call c_f_pointer (cptr, s, shape=[huge(1)])
-    !n = 0
-    !do while (s(n+1) /= c_null_char)  ! string better be null terminated!
-    !  n = n + 1
-    !end do
-    !fptr => f_string_pointer_aux (cptr, n)
-  contains
-    function f_string_pointer_aux(cptr, len) result(fptr)
-      type(c_ptr), intent(in) :: cptr
-      integer(c_size_t), intent(in) :: len
-      character(len,kind=c_char), pointer :: fptr
-#ifdef __IBMC__
-      fptr => null() ! XLF does not see the next line as defining FPTR
-#endif
-      call c_f_pointer (cptr, fptr)
-    end function
-  end function f_string_pointer
+  ! Scan one input byte at POSITION. The scanner state lets a token or
+  ! comment span input buffers. Return NO_TOKEN when this byte does not
+  ! complete a token. CONSUMED tells PARSE_INPUT whether to advance.
+  !
+  ! State           Meaning
+  ! between_tokens  Skip whitespace, check for comments, or call START_TOKEN.
+  ! after_slash     Expect "/" or "*" to choose the comment kind.
+  ! line_comment    Consume comment text up to a line break.
+  ! block_comment   Consume comment text and look for "*".
+  ! block_star      A "*" was seen in a block comment. "/" closes it.
+  ! in_string       Read quoted text with SCAN_STRING.
+  ! in_escape       Read the byte after a string backslash with SCAN_STRING.
+  ! in_number       Scan number text with SCAN_NUMBER and finish at a delimiter.
+  ! in_literal      Match null, true, or false, then normally check a delimiter.
+  !
+  ! Within in_number, number_state tracks the syntax of the number.
+  !
+  ! A string token consumes its closing quote. A number or literal can
+  ! emit a token with CONSUMED false so the parser can scan the delimiter
+  ! again. With ALLOW_TRAILING_GARBAGE at the root, emit a matched literal
+  ! immediately and let a complete number end at any byte that cannot
+  ! extend it. SCAN_EOF handles a pending token at end of input. On error,
+  ! MESSAGE and ERROR_AT describe the failure and CONSUMED is false.
 
-  !! FYAJL_STATUS type-bound procedures.
+  subroutine scan_byte(this, byte, position, token, consumed, allow_trailing_garbage)
 
-  logical function fyajl_status_ne (s1, s2)
-    class(fyajl_status), intent(in) :: s1, s2
-    fyajl_status_ne = (s1%value /= s2%value)
-  end function fyajl_status_ne
+    class(scanner), intent(inout) :: this
+    character, intent(in) :: byte
+    type(source_position), intent(in) :: position
+    integer, intent(out) :: token
+    logical, intent(out) :: consumed
+    logical, intent(in) :: allow_trailing_garbage
 
-  logical function fyajl_status_eq (s1, s2)
-    class(fyajl_status), intent(in) :: s1, s2
-    fyajl_status_eq = (s1%value == s2%value)
-  end function fyajl_status_eq
+    token = no_token
+    consumed = .true.
 
-  !! FYAJL_GEN_STATUS type-bound procedures.
+    select case (this%state)
+    case (between_tokens)
+      select case (byte)
+      case (' ', tab, lf, cr)
+        if (is_newline(byte)) this%newline_pending = .true.
+        return
+      case ('/')
+        if (this%allow_comments) then
+          this%state = after_slash
+          return
+        end if
+      case ('!')
+        if (this%allow_bang_comments) then
+          this%state = line_comment
+          return
+        end if
+      end select
+      call this%start_token(byte, position, token)
 
-  logical function fyajl_gen_status_ne (s1, s2)
-    class(fyajl_gen_status), intent(in) :: s1, s2
-    fyajl_gen_status_ne = (s1%value /= s2%value)
-  end function fyajl_gen_status_ne
+    case (after_slash)
+      select case (byte)
+      case ('/')
+        this%state = line_comment
+      case ('*')
+        this%state = block_comment
+      case default
+        this%message = 'Expected "/" or "*" after "/" to start a comment.'
+        this%error_at = position
+      end select
 
-  logical function fyajl_gen_status_eq (s1, s2)
-    class(fyajl_gen_status), intent(in) :: s1, s2
-    fyajl_gen_status_eq = (s1%value == s2%value)
-  end function fyajl_gen_status_eq
+    case (line_comment)
+      if (is_newline(byte)) then
+        this%newline_pending = .true.
+        this%state = between_tokens
+      end if
 
-  !! The YAJL callback functions that populate the yajl_callbacks struct.
-  !! Their interfaces are interoperable with the prototypes in yajl_parse.h.
-  !! These need to be module functions in order to get their C addresses with
-  !! the C_FUNLOC intrinsic (i.e., they can't be type-bound procedures).
-  !! Note that these delegate to the appropriate application-supplied callback
-  !! functions with only a bit of massaging of the input in the case of strings
-  !! and boolean values.  Note that these are given empty binding names so that
-  !! they are not directly exposed externally.
+    case (block_comment, block_star)
+      if (is_newline(byte)) this%newline_pending = .true.
+      if (this%state == block_star .and. byte == '/') then
+        this%state = between_tokens
+      else if (byte == '*') then
+        this%state = block_star
+      else
+        this%state = block_comment
+      end if
 
-  integer(c_int) function fyajl_start_map(ctx) bind(c,name='')
-    type(c_ptr), value :: ctx
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (ctx, box)
-    fyajl_start_map = box%callbacks%start_map()
-  end function fyajl_start_map
+    case (in_string, in_escape)
+      call this%scan_string(byte, position, token)
 
-  integer(c_int) function fyajl_end_map(ctx) bind(c,name='')
-    type(c_ptr), value :: ctx
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (ctx, box)
-    fyajl_end_map = box%callbacks%end_map()
-  end function fyajl_end_map
+    case (in_number)
+      if (this%is_delimiter(byte)) then
+        consumed = .false.
+        call this%finish_number(position, token)
+      else if (allow_trailing_garbage) then
+        call this%scan_number(byte, position, token)
+        consumed = token == no_token
+      else
+        call this%scan_number(byte, position)
+      end if
 
-  integer(c_int) function fyajl_map_key(ctx, stringVal, stringLen) bind(c,name='')
-    type(c_ptr), value :: ctx
-    type(c_ptr), value :: stringVal
-    integer(c_size_t), value :: stringLen
-    character(len=stringLen,kind=c_char), pointer :: fstring
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (stringVal, fstring)
-    call c_f_pointer (ctx, box)
-    fyajl_map_key = box%callbacks%map_key(fstring)
-  end function fyajl_map_key
+    case (in_literal)
+      if (this%literal_matched == this%literal_length) then
+        consumed = .false.
+        if (this%is_delimiter(byte)) then
+          token = this%literal_token
+          this%state = between_tokens
+        else
+          this%message = 'Expected a delimiter after the JSON literal.'
+          this%error_at = position
+        end if
+      else if (byte == this%literal(this%literal_matched+1:this%literal_matched+1)) then
+        this%literal_matched = this%literal_matched + 1
+        if (allow_trailing_garbage .and. this%literal_matched == this%literal_length) then
+          token = this%literal_token
+          this%state = between_tokens
+        end if
+      else
+        this%message = 'Invalid JSON literal. Expected "' // trim(this%literal) // '".'
+        this%error_at = this%token_start
+      end if
+    end select
 
-  integer(c_int) function fyajl_null(ctx) bind(c,name='')
-    type(c_ptr), value :: ctx
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (ctx, box)
-    fyajl_null = box%callbacks%null_value()
-  end function fyajl_null
+    if (this%message /= '') consumed = .false.
 
-  integer(c_int) function fyajl_boolean(ctx, boolVal) bind(c,name='')
-    type(c_ptr), value :: ctx
-    integer(c_int), value :: boolVal
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (ctx, box)
-    fyajl_boolean = box%callbacks%logical_value(boolVal/=0)
-  end function fyajl_boolean
+  end subroutine scan_byte
 
-  integer(c_int) function fyajl_integer(ctx, integerVal) bind(c,name='')
-    type(c_ptr), value :: ctx
-    integer(c_long_long), value :: integerVal
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (ctx, box)
-    fyajl_integer = box%callbacks%integer_value(integerVal)
-  end function fyajl_integer
 
-  integer(c_int) function fyajl_double(ctx, doubleVal) bind(c,name='')
-    type(c_ptr), value :: ctx
-    real(c_double), value :: doubleVal
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (ctx, box)
-    fyajl_double = box%callbacks%double_value(doubleVal)
-  end function fyajl_double
+  subroutine start_token(this, byte, position, token)
 
-  integer(c_int) function fyajl_string(ctx, stringVal, stringLen) bind(c,name='')
-    type(c_ptr), value :: ctx
-    type(c_ptr), value :: stringVal
-    integer(c_size_t), value :: stringLen
-    character(len=stringLen,kind=c_char), pointer :: fstring
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (stringVal, fstring)
-    call c_f_pointer (ctx, box)
-    fyajl_string = box%callbacks%string_value(fstring)
-  end function fyajl_string
+    class(scanner), intent(inout) :: this
+    character, intent(in) :: byte
+    type(source_position), intent(in) :: position
+    integer, intent(out) :: token
 
-  integer(c_int) function fyajl_start_array(ctx) bind(c,name='')
-    type(c_ptr), value :: ctx
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (ctx, box)
-    fyajl_start_array = box%callbacks%start_array()
-  end function fyajl_start_array
+    this%token_start = position
+    this%token_after_newline = this%newline_pending
+    this%newline_pending = .false.
+    token = no_token
+    select case (byte)
+    case ('{')
+      token = map_open
+    case ('}')
+      token = map_close
+    case ('[')
+      token = array_open
+    case (']')
+      token = array_close
+    case (':')
+      token = colon
+    case (',')
+      token = comma
+    case ('"')
+      this%state = in_string
+      this%length = 0
+      if (.not. allocated(this%text)) call this%grow_text(position)
+    case ('n', 't', 'f')
+      this%state = in_literal
+      select case (byte)
+      case ('n')
+        this%literal = 'null'
+        this%literal_length = 4
+        this%literal_token = null_token
+      case ('t')
+        this%literal = 'true'
+        this%literal_length = 4
+        this%literal_token = true_token
+      case ('f')
+        this%literal = 'false'
+        this%literal_length = 5
+        this%literal_token = false_token
+      end select
+      this%literal_matched = 1
+    case ('-', '0':'9', '.')
+      this%state = in_number
+      this%number_state = number_start
+      this%length = 0
+      call this%scan_number(byte, position)
+    case default
+      this%message = 'Unexpected byte in JSON input.'
+      this%error_at = position
+    end select
 
-  integer(c_int) function fyajl_end_array(ctx) bind(c,name='')
-    type(c_ptr), value :: ctx
-    type(callbacks_box), pointer :: box
-    call c_f_pointer (ctx, box)
-    fyajl_end_array = box%callbacks%end_array()
-  end function fyajl_end_array
+  end subroutine start_token
 
-  subroutine emitter_init (this)
-    class(fyajl_emitter), intent(out), target :: this
-    !! Create the yajl parser object.
-    this%handle = yajl_gen_alloc(C_NULL_PTR)
-  end subroutine emitter_init
+  ! Scan one byte of a quoted string, decoding escapes into the token buffer.
+  ! Emit a string token when the closing quote is reached.
+  ! SCAN_BYTE calls this in state in_string or in_escape. In the latter state,
+  ! the current byte follows a backslash.
 
-  subroutine fyajl_emitter_dealloc (this)
-    type(fyajl_emitter) :: this
-    if (c_associated(this%handle)) call yajl_gen_free (this%handle)
-    this%handle = C_NULL_PTR
-  end subroutine fyajl_emitter_dealloc
+  subroutine scan_string(this, byte, position, token)
 
-  subroutine emit_array_open (this)
-    class(fyajl_emitter), intent(in) :: this
-    type(fyajl_gen_status) :: stat
-    stat%value = yajl_gen_array_open(this%handle)
-    INSIST(stat == FYAJL_GEN_STATUS_OK)
-  end subroutine emit_array_open
+    class(scanner), intent(inout) :: this
+    character, intent(in) :: byte
+    type(source_position), intent(in) :: position
+    integer, intent(out) :: token
 
-  subroutine emit_array_close (this)
-    class(fyajl_emitter), intent(in) :: this
-    type(fyajl_gen_status) :: stat
-    stat%value = yajl_gen_array_close(this%handle)
-    INSIST(stat == FYAJL_GEN_STATUS_OK)
-  end subroutine emit_array_close
+    character :: decoded
 
-  subroutine emit_map_open (this)
-    class(fyajl_emitter), intent(in) :: this
-    type(fyajl_gen_status) :: stat
-    stat%value = yajl_gen_map_open(this%handle)
-    INSIST(stat == FYAJL_GEN_STATUS_OK)
-  end subroutine emit_map_open
+    token = no_token
+    if (this%state == in_string) then
+      select case (byte)
+      case ('"')
+        token = string_token
+        this%state = between_tokens
+      case (backslash)
+        this%state = in_escape
+      case default
+        if (iachar(byte) < 32) then
+          this%message = 'Unescaped control byte in JSON string.'
+          this%error_at = position
+        else
+          call this%append_byte(byte, position)
+        end if
+      end select
+    else
+      select case (byte)
+      case ('"', backslash, '/')
+        decoded = byte
+      case ('b')
+        decoded = achar(8)
+      case ('f')
+        decoded = achar(12)
+      case ('n')
+        decoded = lf
+      case ('r')
+        decoded = cr
+      case ('t')
+        decoded = tab
+      case ('u')
+        this%message = 'Unicode escapes are not supported in this version.'
+      case default
+        this%message = 'Invalid escape in JSON string.'
+      end select
 
-  subroutine emit_map_close (this)
-    class(fyajl_emitter), intent(in) :: this
-    type(fyajl_gen_status) :: stat
-    stat%value = yajl_gen_map_close(this%handle)
-    INSIST(stat == FYAJL_GEN_STATUS_OK)
-  end subroutine emit_map_close
+      if (this%message == '') then
+        call this%append_byte(decoded, position)
+        this%state = in_string
+      else
+        this%error_at = position
+      end if
+    end if
 
-  subroutine emit_integer (this, value)
-    class(fyajl_emitter), intent(in) :: this
-    integer(c_long_long), intent(in) :: value
-    type(fyajl_gen_status) :: stat
-    stat%value = yajl_gen_integer(this%handle, value)
-    INSIST(stat == FYAJL_GEN_STATUS_OK)
-  end subroutine emit_integer
+  end subroutine scan_string
 
-  subroutine emit_double (this, value)
-    class(fyajl_emitter), intent(in) :: this
-    real(c_double), intent(in) :: value
-    type(fyajl_gen_status) :: stat
-    stat%value = yajl_gen_double(this%handle, value)
-    INSIST(stat == FYAJL_GEN_STATUS_OK)
-  end subroutine emit_double
+  ! Scan one byte of a number. START_TOKEN passes the first byte with state
+  ! set to in_number and number_state set to number_start. A valid byte advances
+  ! the number state and is appended to the token buffer. FINISH_NUMBER checks
+  ! whether the token can end at a delimiter or at end of input.
+  ! If TOKEN is present, also try to finish when the byte cannot extend the
+  ! number. SCAN_BYTE uses this form for a root value with trailing garbage.
 
-  subroutine emit_logical (this, value)
-    class(fyajl_emitter), intent(in) :: this
-    logical, intent(in) :: value
-    type(fyajl_gen_status) :: stat
-    integer(c_int) :: cbool
-    cbool = 0
-    if (value) cbool = 1
-    stat%value = yajl_gen_bool(this%handle, cbool)
-    INSIST(stat == FYAJL_GEN_STATUS_OK)
-  end subroutine emit_logical
+  subroutine scan_number(this, byte, position, token)
 
-  subroutine emit_string (this, value)
-    class(fyajl_emitter), intent(in) :: this
-    character(*,kind=c_char), intent(in) :: value
-    type(fyajl_gen_status) :: stat
-    stat%value = yajl_gen_string(this%handle, value, int(len_trim(value),kind=c_size_t))
-    INSIST(stat == FYAJL_GEN_STATUS_OK)
-  end subroutine emit_string
+    class(scanner), intent(inout) :: this
+    character, intent(in) :: byte
+    type(source_position), intent(in) :: position
+    integer, intent(out), optional :: token
 
-  subroutine get_buffer (this, buffer)
-    class(fyajl_emitter), intent(in) :: this
-    character(:,kind=c_char), pointer, intent(out) :: buffer
-    type(fyajl_gen_status) :: stat
-    type(c_ptr) :: cptr
-    integer(c_size_t) :: buflen
-    stat%value = yajl_gen_get_buf(this%handle, cptr, buflen)
-    INSIST(stat == FYAJL_GEN_STATUS_OK)
-    buffer => f_string_pointer(cptr, buflen)
-  contains
-    function f_string_pointer (cptr, len) result(fptr)
-      type(c_ptr), intent(in) :: cptr
-      integer(c_size_t), intent(in) :: len
-      character(len,kind=c_char), pointer :: fptr
-#ifdef __IBMC__
-      fptr => null() ! XLF does not see the next line as defining FPTR
-#endif
-      call c_f_pointer (cptr, fptr)
-    end function
-  end subroutine get_buffer
+    integer :: next_state
+    logical :: digit
 
-  subroutine clear_buffer (this)
-    class(fyajl_emitter), intent(in) :: this
-    call yajl_gen_clear (this%handle)
-  end subroutine clear_buffer
+    if (present(token)) token = no_token
+    next_state = 0
+    digit = iachar(byte) >= iachar('0') .and. iachar(byte) <= iachar('9')
+    select case (this%number_state)
+    case (number_start, number_minus)
+      if (byte == '-' .and. this%number_state == number_start) then
+        next_state = number_minus
+      else if (byte == '0') then
+        next_state = number_zero
+      else if (digit) then
+        next_state = number_whole
+      else if (byte == '.' .and. this%allow_leading_point) then
+        next_state = number_dot
+      end if
+    case (number_zero, number_whole)
+      if (digit .and. this%number_state == number_whole) then
+        next_state = number_whole
+      else if (byte == '.') then
+        next_state = number_dot
+      else if (byte == 'e' .or. byte == 'E') then
+        next_state = number_e
+      end if
+    case (number_dot, number_fraction)
+      if (digit) then
+        next_state = number_fraction
+      else if (this%number_state == number_fraction .and. (byte == 'e' .or. byte == 'E')) then
+        next_state = number_e
+      end if
+    case (number_e, number_esign, number_exponent)
+      if (digit) then
+        next_state = number_exponent
+      else if (this%number_state == number_e .and. (byte == '+' .or. byte == '-')) then
+        next_state = number_esign
+      end if
+    end select
+
+    if (next_state /= 0) then
+      this%number_state = next_state
+      call this%append_byte(byte, position)
+    else if (present(token)) then
+      call this%finish_number(position, token)
+    else
+      this%message = 'Invalid JSON number.'
+      this%error_at = position
+    end if
+
+  end subroutine scan_number
+
+
+  subroutine finish_number(this, position, token)
+
+    class(scanner), intent(inout) :: this
+    type(source_position), intent(in) :: position
+    integer, intent(out) :: token
+
+    token = no_token
+    select case (this%number_state)
+    case (number_zero, number_whole, number_fraction, number_exponent)
+      token = number_token
+      this%state = between_tokens
+    case default
+      this%message = 'Incomplete JSON number. Expected a digit.'
+      this%error_at = position
+    end select
+
+  end subroutine finish_number
+
+  ! Finish scanning when COMPLETE_PARSE signals end of input. Emit a pending
+  ! number or literal if it is complete, and let EOF terminate a line comment.
+  ! Report unfinished tokens and block comments at the supplied EOF position.
+
+  subroutine scan_eof(this, position, token)
+
+    class(scanner), intent(inout) :: this
+    type(source_position), intent(in) :: position
+    integer, intent(out) :: token
+
+    token = no_token
+    this%error_at = position
+    select case (this%state)
+    case (between_tokens, line_comment)
+      this%state = between_tokens
+    case (after_slash)
+      this%message = 'Unexpected end of input. Expected "/" or "*" to start a comment.'
+    case (block_comment, block_star)
+      this%message = 'Unexpected end of input. Expected "*/" to close the block comment.'
+    case (in_string)
+      this%message = 'Unexpected end of input. Expected a closing quote.'
+    case (in_escape)
+      this%message = 'Unexpected end of input inside a string escape.'
+    case (in_literal)
+      if (this%literal_matched == this%literal_length) then
+        token = this%literal_token
+        this%state = between_tokens
+      else
+        this%message = 'Unexpected end of input. Expected JSON literal "' // trim(this%literal) // '".'
+      end if
+    case (in_number)
+      call this%finish_number(position, token)
+      if (token == no_token) this%message = 'Unexpected end of input in a JSON number. Expected a digit.'
+    end select
+
+  end subroutine scan_eof
+
+  pure logical function is_delimiter(this, byte)
+    class(scanner), intent(in) :: this
+    character, intent(in) :: byte
+    select case (byte)
+    case (' ', tab, lf, cr, '{', '}', '[', ']', ',', ':')
+      is_delimiter = .true.
+    case ('/')
+      is_delimiter = this%allow_comments
+    case ('!')
+      is_delimiter = this%allow_bang_comments
+    case default
+      is_delimiter = .false.
+    end select
+  end function
+
+  ! Recognize individual CR and LF bytes. REMEMBER_BYTE uses previous_cr
+  ! to count CR followed by LF as one line ending, even across input buffers.
+
+  pure logical function is_newline(byte)
+    character, intent(in) :: byte
+    is_newline = (byte == lf .or. byte == cr)
+  end function
+
+  ! Append one byte to the current token's text. The caller supplies a decoded
+  ! byte for a string or the original input byte for a number. If the buffer
+  ! needs to grow, GROW_TEXT reports any error at the supplied source position.
+
+  subroutine append_byte(this, byte, position)
+    class(scanner), intent(inout) :: this
+    character, intent(in) :: byte
+    type(source_position), intent(in) :: position
+    if (.not. allocated(this%text)) then
+      call this%grow_text(position)
+    else if (this%length == len(this%text)) then
+      call this%grow_text(position)
+    end if
+    if (this%message /= '') return
+    this%length = this%length + 1
+    this%text(this%length:this%length) = byte
+  end subroutine
+
+
+  subroutine grow_text(this, position)
+
+    class(scanner), intent(inout) :: this
+    type(source_position), intent(in) :: position
+
+    character(:), allocatable :: text
+    integer :: capacity, ios
+
+    if (this%length == token_limit) then
+      this%message = 'JSON token exceeds the token size limit.'
+      this%error_at = position
+      return
+    end if
+
+    capacity = max(128, 2*this%length)
+    allocate(character(min(token_limit, capacity)) :: text, stat=ios)
+    if (ios /= 0) then
+      this%message = 'Unable to allocate JSON token storage.'
+      this%error_at = position
+      return
+    end if
+    if (this%length > 0) text(:this%length) = this%text(:this%length)
+    call move_alloc(text, this%text)
+
+  end subroutine grow_text
 
 end module yajl_fort

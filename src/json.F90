@@ -40,8 +40,8 @@
 !!  The abstract type JSON_VALUE represents a JSON value.  An instance will
 !!  have one of the following concrete dynamic types:
 !!
-!!    JSON_INTEGER storing a JSON number without fractional part
-!!    JSON_REAL storing a JSON number with fractional part
+!!    JSON_INTEGER storing a number written without a decimal point or exponent
+!!    JSON_REAL storing a number written with a decimal point or exponent
 !!    JSON_STRING storing a JSON string
 !!    JSON_BOOLEAN storing the JSON literals true and false
 !!    JSON_NULL representing the JSON literal null
@@ -600,7 +600,7 @@ contains
     class(json_struct), allocatable :: struct
     call this%stack%pop (struct)
     select type (struct)
-    type is (json_object) ! this must be true if yajl is doing its job
+    type is (json_object) ! The parser delivers keys only inside objects.
       if (struct%mapped(value)) then
         this%errmsg = 'object member with this name already exists'
         status = FYAJL_TERMINATE_PARSING
@@ -694,7 +694,6 @@ contains
   subroutine json_from_stream (unit, value, stat, errmsg, bufsize)
 
     use,intrinsic :: iso_fortran_env, only: iostat_end
-    use,intrinsic :: iso_c_binding, only: c_char
 
     integer, intent(in) :: unit
     class(json_value), allocatable, intent(out) :: value
@@ -703,11 +702,11 @@ contains
     integer, intent(in), optional :: bufsize  ! for testing purposes mostly
 
     type(json_builder), target :: builder
-    type(fyajl_parser), target :: parser
+    type(fyajl_parser) :: parser
     type(fyajl_status) :: yajl_stat
 
     integer, parameter :: BUFFER_SIZE = 4096
-    character(kind=c_char), allocatable :: buffer(:)
+    character, allocatable :: buffer(:)
     integer :: buflen, last_pos, curr_pos, ios
 
     !TODO: check unit is open with unformatted stream access
@@ -715,6 +714,11 @@ contains
     stat = 0
 
     if (present(bufsize)) then
+      if (bufsize <= 0) then
+        stat = -1
+        errmsg = 'Stream buffer size must be positive.'
+        return
+      end if
       allocate(buffer(bufsize))
     else
       allocate(buffer(BUFFER_SIZE))
@@ -745,8 +749,7 @@ contains
       if (buflen > 0) then
         call parser%parse (buffer(:buflen), yajl_stat)
         if (yajl_stat /= FYAJL_STATUS_OK) then
-          errmsg = fyajl_get_error(parser, .true., buffer(:buflen))
-          if (yajl_stat == FYAJL_STATUS_CLIENT_CANCELED) errmsg = errmsg // builder%errmsg
+          errmsg = parse_error(parser, builder)
           stat = -1
           exit
         end if
@@ -755,8 +758,7 @@ contains
       if (ios == iostat_end) then
         call parser%complete_parse (yajl_stat)
         if (yajl_stat /= FYAJL_STATUS_OK) then
-          errmsg = fyajl_get_error(parser, .false., buffer(:buflen))
-          if (yajl_stat == FYAJL_STATUS_CLIENT_CANCELED) errmsg = errmsg // builder%errmsg
+          errmsg = parse_error(parser, builder)
           stat = -1
         else
           call move_alloc (builder%result, value)
@@ -769,42 +771,36 @@ contains
 
   subroutine json_from_string (string, value, stat, errmsg)
 
-    use,intrinsic :: iso_c_binding, only: c_loc, c_f_pointer
-
-    character(*), intent(in), target :: string
+    character(*), intent(in) :: string
     class(json_value), allocatable, intent(out) :: value
     integer, intent(out) :: stat
     character(:), allocatable, intent(out) :: errmsg
 
     type(json_builder), target :: builder
-    type(fyajl_parser), target :: parser
+    type(fyajl_parser) :: parser
     type(fyajl_status) :: yajl_stat
-    character, pointer :: buffer(:)
 
     stat = 0
 
-    !! This may be a little dicey...
-    call c_f_pointer (c_loc(string(1:1)), buffer, shape=[len(string)])
-
     call parser%init (builder)
-    !call parser%set_option (FYAJL_ALLOW_COMMENTS)
-    !call parser%set_option (FYAJL_ALLOW_TRAILING_GARBAGE)
-    call parser%parse (buffer, yajl_stat)
+    call parser%parse (string, yajl_stat)
+    if (yajl_stat == FYAJL_STATUS_OK) call parser%complete_parse (yajl_stat)
     if (yajl_stat /= FYAJL_STATUS_OK) then
-      errmsg = fyajl_get_error(parser, .true., buffer)
-      if (yajl_stat == FYAJL_STATUS_CLIENT_CANCELED) errmsg = errmsg // builder%errmsg
-      stat = -1
-      return
-    end if
-    call parser%complete_parse (yajl_stat)
-    if (yajl_stat /= FYAJL_STATUS_OK) then
-      errmsg = fyajl_get_error(parser, .false., buffer)
-      if (yajl_stat == FYAJL_STATUS_CLIENT_CANCELED) errmsg = errmsg // builder%errmsg
+      errmsg = parse_error(parser, builder)
       stat = -1
       return
     end if
     call move_alloc (builder%result, value)
 
   end subroutine json_from_string
+
+  function parse_error (parser, builder) result(errmsg)
+    type(fyajl_parser), intent(in) :: parser
+    type(json_builder), intent(in) :: builder
+    character(:), allocatable :: errmsg
+
+    errmsg = fyajl_get_error(parser)
+    if (allocated(builder%errmsg)) errmsg = errmsg // new_line('a') // builder%errmsg
+  end function parse_error
 
 end module json
