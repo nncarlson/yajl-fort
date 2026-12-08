@@ -34,6 +34,8 @@ Parameters
     ``FYAJL_ALLOW_COMMENTS``,
     ``FYAJL_ALLOW_BANG_COMMENTS``,
     ``FYAJL_ALLOW_TRAILING_GARBAGE``,
+    ``FYAJL_ALLOW_MULTIPLE_DOCUMENTS``,
+    ``FYAJL_ALLOW_PARTIAL_DOCUMENT``,
     ``FYAJL_ALLOW_TRAILING_COMMAS``,
     ``FYAJL_ALLOW_LEADING_DECIMAL_POINT``
 
@@ -224,6 +226,16 @@ puts the parser in the error state, including when ``stat`` is omitted.
   Stop scanning at the end of the first complete top-level value. Bytes
   after that value in the same buffer or in later buffers are ignored and
   excluded from ``bytes_consumed()``. Call ``complete_parse`` as usual.
+``FYAJL_ALLOW_MULTIPLE_DOCUMENTS``
+  Parse successive top-level values in the same stream. Each value delivers
+  the usual callbacks, so applications can use nesting depth to track value
+  boundaries. Call ``complete_parse`` at the end of the stream. If both options
+  are enabled, this takes precedence over ``FYAJL_ALLOW_TRAILING_GARBAGE``.
+``FYAJL_ALLOW_PARTIAL_DOCUMENT``
+  Allow end of input before a complete top-level value, including inside an
+  open container, string, or block comment. Only completed tokens deliver
+  callbacks. Invalid syntax and incomplete literals, numbers, and escapes
+  still cause errors.
 ``FYAJL_ALLOW_TRAILING_COMMAS``
   Permit one final comma in a nonempty array or object, such as ``[1,]``.
 ``FYAJL_ALLOW_LEADING_DECIMAL_POINT``
@@ -233,9 +245,7 @@ puts the parser in the error state, including when ``stat`` is omitted.
 Comments can appear wherever whitespace is allowed. A line comment ends at
 LF, CRLF, CR, or EOF. CRLF counts as one line ending.
 
-This version rejects ``FYAJL_DONT_VALIDATE_STRINGS``,
-``FYAJL_ALLOW_MULTIPLE_DOCUMENTS``, and
-``FYAJL_ALLOW_PARTIAL_DOCUMENT`` at configuration time.
+This version rejects ``FYAJL_DONT_VALIDATE_STRINGS`` at configuration time.
 
 Encoding, numbers, and limits
 -----------------------------

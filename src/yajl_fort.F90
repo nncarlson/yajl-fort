@@ -62,11 +62,11 @@ module yajl_fort
       FYAJL_STATUS_CLIENT_CANCELED = fyajl_status(1), FYAJL_STATUS_ERROR = fyajl_status(2)
   public :: fyajl_get_error, fyajl_status_to_string
 
-  integer, parameter, public :: FYAJL_ALLOW_COMMENTS = 1, FYAJL_ALLOW_TRAILING_GARBAGE = 4, FYAJL_ALLOW_BANG_COMMENTS = 32, &
+  integer, parameter, public :: FYAJL_ALLOW_COMMENTS = 1, FYAJL_ALLOW_TRAILING_GARBAGE = 4, &
+      FYAJL_ALLOW_MULTIPLE_DOCUMENTS = 8, FYAJL_ALLOW_PARTIAL_DOCUMENT = 16, FYAJL_ALLOW_BANG_COMMENTS = 32, &
       FYAJL_ALLOW_TRAILING_COMMAS = 64, FYAJL_ALLOW_LEADING_DECIMAL_POINT = 128
-  ! Retain the legacy identifiers so callers can detect unsupported options at run time.
-  integer, parameter, public :: FYAJL_DONT_VALIDATE_STRINGS = 2, &
-      FYAJL_ALLOW_MULTIPLE_DOCUMENTS = 8, FYAJL_ALLOW_PARTIAL_DOCUMENT = 16
+  ! Retain this legacy identifier so callers can detect the unsupported option at run time.
+  integer, parameter, public :: FYAJL_DONT_VALIDATE_STRINGS = 2
 
   integer, parameter :: uninitialized = 0, active = 1, completed = 2, failed = 3, canceled = 4
   integer, parameter :: root_value = 1, root_end = 2, object_first = 3, object_key = 4, &
@@ -115,6 +115,7 @@ module yajl_fort
     integer :: state = uninitialized
     logical :: started = .false., allow_trailing_commas = .false.
     logical :: allow_trailing_garbage = .false.
+    logical :: allow_multiple_documents = .false., allow_partial_document = .false.
     type(scanner) :: lexer
     integer :: root = root_value
     integer, allocatable :: stack(:)
@@ -173,6 +174,10 @@ contains
         this%lexer%allow_comments = enable
       case (FYAJL_ALLOW_TRAILING_GARBAGE)
         this%allow_trailing_garbage = enable
+      case (FYAJL_ALLOW_MULTIPLE_DOCUMENTS)
+        this%allow_multiple_documents = enable
+      case (FYAJL_ALLOW_PARTIAL_DOCUMENT)
+        this%allow_partial_document = enable
       case (FYAJL_ALLOW_BANG_COMMENTS)
         this%lexer%allow_bang_comments = enable
       case (FYAJL_ALLOW_TRAILING_COMMAS)
@@ -227,7 +232,7 @@ contains
 
     integer(int64) :: i
     integer :: token, count, k
-    logical :: consumed
+    logical :: consumed, stop_after_root, require_root_delimiter
     character :: byte
     character(excerpt_radius) :: following
 
@@ -254,19 +259,22 @@ contains
 
     if (length > 0) this%started = .true.  ! disable parser option changes
 
+    ! As in YAJL, multiple documents take precedence over trailing garbage.
+    stop_after_root = this%allow_trailing_garbage .and. .not. this%allow_multiple_documents
+    require_root_delimiter = .not. (this%allow_trailing_garbage .or. this%allow_multiple_documents)
+
     ! Scan the buffer one byte at a time. Advance only when SCAN_BYTE
     ! consumes the byte, so a delimiter that completes a token can be
     ! scanned again. Pass each complete token to ACCEPT_TOKEN to check
     ! the grammar and dispatch any applicable callback. Stop at the end
     ! of the buffer, on an error, or when a callback cancels parsing.
-    ! With trailing garbage enabled, stop as soon as the top-level value ends.
+    ! In trailing-garbage mode, stop as soon as the top-level value ends.
 
     do while (int(this%used, int64) < length .and. this%state == active)
-      if (this%allow_trailing_garbage .and. this%root == root_end .and. this%depth == 0) exit
+      if (stop_after_root .and. this%root == root_end .and. this%depth == 0) exit
       i = int(this%used, int64) + 1
       byte = buffer(i)
-      call this%lexer%scan_byte(byte, this%position, token, consumed, &
-          this%allow_trailing_garbage .and. this%root == root_value)
+      call this%lexer%scan_byte(byte, this%position, token, consumed, require_root_delimiter .or. this%depth > 0)
       if (consumed) then
         call remember_byte(this, byte)  ! update the circular history and source position
         this%used = this%used + 1
@@ -297,8 +305,8 @@ contains
   end function
 
   ! Signal end of input to SCAN_EOF and pass any final token to ACCEPT_TOKEN.
-  ! Mark the parser completed once a top-level value has been accepted and
-  ! all containers are closed. Report unfinished input as an error.
+  ! Normally at least one top-level value must be accepted and all containers
+  ! must be closed. Partial-document mode relaxes these checks.
   ! For a completed, failed, or canceled parser, return its existing status.
 
   subroutine complete_parse(this, stat)
@@ -310,16 +318,16 @@ contains
 
     select case (this%state)
     case (active)
-      call this%lexer%scan_eof(this%position, token)
+      call this%lexer%scan_eof(this%position, token, this%allow_partial_document)
       if (this%lexer%message /= '') then
         call fail(this, this%lexer%message, this%lexer%error_at)
       else if (token /= no_token) then
         call accept_token(this, token)
       end if
       if (this%state == active) then
-        if (this%depth /= 0) then
+        if (.not. this%allow_partial_document .and. this%depth /= 0) then
           call fail(this, 'Unexpected end of input. ' // expected_input(this%stack(this%depth)), this%position)
-        else if (this%root == root_value) then
+        else if (.not. this%allow_partial_document .and. this%root == root_value) then
           call fail(this, 'Unexpected end of input. Expected a JSON value.', this%position)
         else
           this%state = completed
@@ -384,7 +392,7 @@ contains
   !
   ! State          Expected input
   ! root_value     Top-level value.
-  ! root_end       End of input.
+  ! root_end       End of input, or another value in multiple-document mode.
   ! object_first   String key or "}" for an empty object.
   ! object_key     String key after a comma.
   ! object_colon   ":" after a key.
@@ -410,6 +418,7 @@ contains
 
     expected = this%root
     if (this%depth > 0) expected = this%stack(this%depth)
+    if (expected == root_end .and. this%allow_multiple_documents) expected = root_value
     key = .false.
 
     select case (token)
@@ -815,19 +824,20 @@ contains
   !
   ! A string token consumes its closing quote. A number or literal can
   ! emit a token with CONSUMED false so the parser can scan the delimiter
-  ! again. With ALLOW_TRAILING_GARBAGE at the root, emit a matched literal
-  ! immediately and let a complete number end at any byte that cannot
-  ! extend it. SCAN_EOF handles a pending token at end of input. On error,
+  ! again. If REQUIRE_DELIMITER is false, emit a matched literal immediately
+  ! and let a complete number end at any byte that cannot extend it. This
+  ! applies at the root in multiple-document and trailing-garbage modes.
+  ! SCAN_EOF handles a pending token at end of input. On error,
   ! MESSAGE and ERROR_AT describe the failure and CONSUMED is false.
 
-  subroutine scan_byte(this, byte, position, token, consumed, allow_trailing_garbage)
+  subroutine scan_byte(this, byte, position, token, consumed, require_delimiter)
 
     class(scanner), intent(inout) :: this
     character, intent(in) :: byte
     type(source_position), intent(in) :: position
     integer, intent(out) :: token
     logical, intent(out) :: consumed
-    logical, intent(in) :: allow_trailing_garbage
+    logical, intent(in) :: require_delimiter
 
     token = no_token
     consumed = .true.
@@ -885,7 +895,7 @@ contains
       if (this%is_delimiter(byte)) then
         consumed = .false.
         call this%finish_number(position, token)
-      else if (allow_trailing_garbage) then
+      else if (.not. require_delimiter) then
         call this%scan_number(byte, position, token)
         consumed = token == no_token
       else
@@ -904,7 +914,7 @@ contains
         end if
       else if (byte == this%literal(this%literal_matched+1:this%literal_matched+1)) then
         this%literal_matched = this%literal_matched + 1
-        if (allow_trailing_garbage .and. this%literal_matched == this%literal_length) then
+        if (.not. require_delimiter .and. this%literal_matched == this%literal_length) then
           token = this%literal_token
           this%state = between_tokens
         end if
@@ -1041,7 +1051,7 @@ contains
   ! the number state and is appended to the token buffer. FINISH_NUMBER checks
   ! whether the token can end at a delimiter or at end of input.
   ! If TOKEN is present, also try to finish when the byte cannot extend the
-  ! number. SCAN_BYTE uses this form for a root value with trailing garbage.
+  ! number. SCAN_BYTE uses this form when a root value needs no delimiter.
 
   subroutine scan_number(this, byte, position, token)
 
@@ -1122,13 +1132,15 @@ contains
 
   ! Finish scanning when COMPLETE_PARSE signals end of input. Emit a pending
   ! number or literal if it is complete, and let EOF terminate a line comment.
-  ! Report unfinished tokens and block comments at the supplied EOF position.
+  ! In partial-document mode, also allow EOF in a string or block comment.
+  ! Report other unfinished tokens at the supplied EOF position.
 
-  subroutine scan_eof(this, position, token)
+  subroutine scan_eof(this, position, token, allow_partial_document)
 
     class(scanner), intent(inout) :: this
     type(source_position), intent(in) :: position
     integer, intent(out) :: token
+    logical, intent(in) :: allow_partial_document
 
     token = no_token
     this%error_at = position
@@ -1138,9 +1150,11 @@ contains
     case (after_slash)
       this%message = 'Unexpected end of input. Expected "/" or "*" to start a comment.'
     case (block_comment, block_star)
-      this%message = 'Unexpected end of input. Expected "*/" to close the block comment.'
+      if (.not. allow_partial_document) then
+        this%message = 'Unexpected end of input. Expected "*/" to close the block comment.'
+      end if
     case (in_string)
-      this%message = 'Unexpected end of input. Expected a closing quote.'
+      if (.not. allow_partial_document) this%message = 'Unexpected end of input. Expected a closing quote.'
     case (in_escape)
       this%message = 'Unexpected end of input inside a string escape.'
     case (in_literal)

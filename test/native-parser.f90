@@ -108,7 +108,8 @@ program native_parser_test
   character, parameter :: lf = achar(10), cr = achar(13), tab = achar(9), bs = achar(92)
   integer, parameter :: comments = FYAJL_ALLOW_COMMENTS, bang = FYAJL_ALLOW_BANG_COMMENTS, &
       trailing = FYAJL_ALLOW_TRAILING_COMMAS, point = FYAJL_ALLOW_LEADING_DECIMAL_POINT
-  integer, parameter :: garbage = FYAJL_ALLOW_TRAILING_GARBAGE
+  integer, parameter :: garbage = FYAJL_ALLOW_TRAILING_GARBAGE, multiple = FYAJL_ALLOW_MULTIPLE_DOCUMENTS, &
+      partial = FYAJL_ALLOW_PARTIAL_DOCUMENT
   character(32) :: stream_argument
   integer :: blocks
 
@@ -120,6 +121,7 @@ program native_parser_test
     call partition_tests()
     call status_tests()
     call trailing_garbage_tests()
+    call document_option_tests()
     call diagnostic_tests()
     call buffer_and_depth_tests()
     call json_module_tests()
@@ -339,7 +341,7 @@ contains
     call check(stat == FYAJL_STATUS_ERROR, 'unset_option had no effect')
 
     call parser%init(callbacks)
-    call parser%set_option(FYAJL_ALLOW_MULTIPLE_DOCUMENTS, stat)
+    call parser%set_option(FYAJL_DONT_VALIDATE_STRINGS, stat)
     call check(stat == FYAJL_STATUS_ERROR, 'Unsupported option was accepted')
     call check(index(fyajl_get_error(parser), 'Unsupported') == 1, 'Unsupported option diagnostic missing')
     call parser%init(callbacks)
@@ -440,6 +442,31 @@ contains
       call check(callbacks%trace == expected, 'Unexpected event trace before trailing garbage: ' // input)
     end do
   end subroutine verify_trailing_garbage
+
+  subroutine document_option_tests ()
+
+    call verify_partitions('{"a":1} [2] true', '{|Ka|I1|}|[|I2|]|true|', [multiple])
+    call verify_partitions('{}[]truefalse1null', '{|}|[|]|true|false|I1|null|', [multiple])
+    call verify_partitions('[] {}', '[|]|{|}|', [multiple, garbage])
+    call verify_partitions('[] garbage', options=[multiple, garbage])
+    call verify_partitions('[]{}')
+    call verify_partitions('', options=[multiple])
+    call verify_partitions('[1] [2', options=[multiple])
+
+    call verify_partitions('', '', [partial])
+    call verify_partitions('[1,2', '[|I1|I2|', [partial])
+    call verify_partitions('{"x":', '{|Kx|', [partial])
+    call verify_partitions('"abc', '', [partial])
+    call verify_partitions('/*abc*', '', [comments, partial])
+    call verify_partitions('[1] [2', '[|I1|]|[|I2|', [multiple, partial])
+    call verify_partitions('"abc' // bs, options=[partial])
+    call verify_partitions('tru', options=[partial])
+    call verify_partitions('1e', options=[partial])
+    call verify_partitions('/', options=[comments, partial])
+    call verify_partitions('[1,]', options=[partial])
+    call verify_partitions('{]', options=[partial])
+
+  end subroutine document_option_tests
 
   subroutine diagnostic_tests ()
     type(fyajl_parser) :: parser
