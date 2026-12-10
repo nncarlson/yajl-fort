@@ -1,5 +1,19 @@
 YAJL-Fort: A Modern Fortran Interface to YAJL
 =============================================
+
+> [!IMPORTANT]
+> **Migrate to fYAJL to remove the YAJL C library dependency**
+>
+> fYAJL 1.0 is a pure Fortran drop-in source replacement for the
+> `yajl_fort` parser interface in YAJL-Fort 1.4. Rebuild your application
+> against fYAJL to remove the YAJL dependency.
+>
+> Applications that use `fyajl_emitter` or the separate `json` module can
+> continue to use YAJL-Fort.
+>
+> [fYAJL 1.0 release](https://github.com/nncarlson/fyajl/releases/tag/v1.0) ·
+> [Installation guide](https://fyajl.readthedocs.io/en/v1.0/build.html)
+
 The YAJL-Fort package provides a modern object-oriented Fortran interface to
 the [YAJL](http://lloyd.github.com/yajl/) C library, which is an event-driven
 parser for JSON data streams. [JSON](http://www.json.org/) is an open standard
