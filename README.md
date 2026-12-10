@@ -15,7 +15,7 @@ YAJL-Fort: A Modern Fortran Interface to YAJL
 > [Installation guide](https://fyajl.readthedocs.io/en/v1.0/build.html)
 
 The YAJL-Fort package provides a modern object-oriented Fortran interface to
-the [YAJL](http://lloyd.github.com/yajl/) C library, which is an event-driven
+the [YAJL](https://github.com/lloyd/yajl/) C library, which is an event-driven
 parser for JSON data streams. [JSON](http://www.json.org/) is an open standard
 data interchange format. It is lightweight, easy for humans to read and write,
 and language independent.
